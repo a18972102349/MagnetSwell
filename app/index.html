@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="session" content="__SECRET__">
+<title>磁涌 · Windows 客户端</title>
+<link rel="icon" href="/logo.svg">
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<aside>
+  <div class="brand"><img src="/logo.svg" alt=""><strong>磁涌</strong><small>2.0</small></div>
+  <nav id="nav" aria-label="主要功能"></nav>
+  <div class="space"></div>
+  <div class="disk"><button data-act="folder" id="folder"></button><div class="line"><i id="usage"></i></div><small id="free">正在读取磁盘信息</small></div>
+  <div id="lower"></div>
+</aside>
+<div class="main">
+  <header><h1 id="heading">资源搜索</h1><div class="space"></div><div id="rates"></div><button class="primary" data-act="new" id="new"></button></header>
+  <main id="view"></main>
+</div>
+<dialog id="modal"></dialog>
+<input type="file" id="upload" accept=".torrent,application/x-bittorrent" multiple hidden>
+<input type="file" id="subtitle" accept=".srt,.vtt" hidden>
+<div id="drop">松开以添加 .torrent 文件</div>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

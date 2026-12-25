@@ -1,0 +1,48 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+
+# Local SDK, packaging and compiler output
+/webview2.nupkg
+/build/
+/dist/
+*.spec
+*.exe
+*.pdb
+*.log
+node_modules/
+
+# Local application data and private configuration
+.env
+.env.*
+settings.json
+favorites.bin
+playback.json
+WebView2/
+downloads/
+bt/
+*.fast
+*.start
+/port
+/preview/
+/desktop-preview/
+
+# OS and editor files
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Only include the original loopback test fixture
+*.torrent
+*.mp4
+!fixture/orbit.torrent
+!fixture/seed/LoopbackTest/orbit.mp4
