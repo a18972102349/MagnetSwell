@@ -105,7 +105,11 @@ select.sort{border:1px solid #dce5ea;padding:6px 7px;border-radius:8px;font-size
 .empty>.ico{color:#87aaa9;width:38px;height:38px;margin-bottom:9px}
 .note,.warning{padding:12px 16px;border-radius:10px;color:#577284;font-size:13px;line-height:1.8;background:#edf4f6;overflow-wrap:anywhere}
 .warning{background:#fff4de;color:#8e5a12;margin-bottom:12px}
-.job{padding:21px 23px}
+.job{padding:21px 23px;scroll-margin-block:16px;transition:background .25s}
+.job.located{background:#edfdf8;box-shadow:inset 4px 0 #16b39f}
+.job .metrics .flex{font-variant-numeric:tabular-nums}
+.job :is(.warning,.diagnosis){white-space:normal}
+.formhint code{overflow-wrap:anywhere;user-select:all}
 .titleline{margin:0 0 12px}
 .titleline strong{font-size:15px}
 .titleline .ico{color:var(--mint)}
@@ -175,6 +179,7 @@ kbd{border:1px solid #eaffff47;border-radius:5px;background:#05384552;color:whit
 .provider.issue small{color:#ab5c0a}
 .provider:hover{border-color:#8ed2c6}
 .manage{margin-top:0}
+.manage .tabs{flex-shrink:0;max-width:100%}
 .manage input,.picktools input{padding:8px 10px;border:1px solid #dce5ea;font-size:13px;border-radius:9px;background:#fff;max-width:190px}
 .transferBar{gap:8px;flex-wrap:wrap;margin-bottom:14px}
 .transferBar:empty{display:none}
@@ -198,7 +203,7 @@ kbd{border:1px solid #eaffff47;border-radius:5px;background:#05384552;color:whit
 .file button .ico{color:currentColor}
 .files{max-height:clamp(125px,31vh,380px);scrollbar-gutter:stable}
 .batchRow{font-size:13px;gap:10px;padding:9px;border-bottom:1px solid var(--line)}
-.batchRow small:last-child{margin-left:auto;min-width:6em;text-align:right}
+.batchRow small:last-child{margin-left:auto;min-width:7em;max-width:60%;text-align:right;overflow-wrap:anywhere}
 .playerInfo{margin-top:12px;color:#5f7587;font-size:13px;gap:12px}
 #buffered{white-space:nowrap;color:var(--mint)}
 .playtools .sort{height:40px}

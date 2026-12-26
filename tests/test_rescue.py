@@ -1,7 +1,7 @@
 """Download recovery regression tests. No access to public swarms or real profiles."""
 import base64, hashlib, sys, tempfile, threading, time, unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from urllib.parse import quote
 root=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(root/'app'))
@@ -18,6 +18,62 @@ def example(private=False):
     return raw,hashlib.sha1(lt.bencode(info)).hexdigest()
 
 class Recovery(unittest.TestCase):
+    def test_builtin_magnet_add_does_not_block_on_origin(self):
+        self.assertEqual(len(rescue.PUBLISHERS),7)
+        for digest,row in rescue.PUBLISHERS.items():
+            with patch.object(server,'urlopen',side_effect=TimeoutError) as fetch:
+                p=server.download_params(digest,'',preview=False)
+                fetch.assert_not_called()
+                self.assertIn(digest,engine.hashes(p.info_hashes))
+                self.assertTrue(p.trackers)
+                alt=server.download_params(row['uri'],'')
+                self.assertIn(digest,engine.hashes(alt.info_hashes))
+                self.assertRaises(ValueError,server.download_params,row['uri']+'?x=1','')
+
+    def test_publisher_refuses_unrelated_metadata(self):
+        raw,digest=example()
+        known=next(iter(rescue.PUBLISHERS))
+        with patch.object(rescue,'build_opener') as build:
+            response=build.return_value.open.return_value.__enter__.return_value
+            response.status=200
+            response.read.return_value=raw
+            self.assertRaises(ValueError,rescue.fetch_publisher,[known])
+            self.assertRaises(ValueError,rescue.fetch_publisher,[digest])
+            self.assertEqual(build.call_count,1)
+
+    def test_official_fetch_is_separate_from_cache_consent(self):
+        digest=next(iter(rescue.PUBLISHERS))
+        e=Mock(isolated=True,lock=threading.RLock(),cfg={'extra':True})
+        request=rescue.MetadataLookup(e)
+        e.isolated=False;e.end.is_set.return_value=False
+        j={'publicMagnet':False,'paused':False,'done':False}
+        e.jobs={digest:j};e.ready=set();e.private=set();e.errors={}
+        h=Mock()
+        h.status.return_value=Mock(paused=False,has_metadata=False)
+        h.status.return_value.errc.value.return_value=0
+        h.info_hashes.return_value=engine.parse_source(digest).info_hashes
+        e.handles={digest:h}
+        for allow in (False,True):
+            j['publicMagnet']=allow
+            rec=dict(job=j,attempt=1,pending=True,origin=True)
+            request.running=1
+            with patch.object(rescue,'fetch_publisher',side_effect=TimeoutError) as primary,patch.object(rescue,'fetch_checked') as cache:
+                request._lookup(digest,rec,[digest])
+                primary.assert_called_once_with([digest])
+                self.assertEqual(cache.call_count,int(allow))
+                self.assertEqual(e.add.call_count,int(allow))
+            self.assertEqual(request.running,0)
+        def stop(_):
+            j['paused']=True
+            raise TimeoutError
+        rec=dict(job=j,attempt=1,pending=True,origin=True)
+        request.entries[digest]=rec
+        request.running=1
+        with patch.object(rescue,'fetch_publisher',side_effect=stop),patch.object(rescue,'fetch_checked') as cache:
+            request._lookup(digest,rec,[digest])
+            cache.assert_not_called()
+        self.assertFalse(request.entries)
+
     def test_input(self):
         raw,digest=example()
         link='magnet:?xt=urn:btih:'+digest

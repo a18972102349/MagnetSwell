@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory(dir=dest) as tmp:
         assert apk.getinfo("classes.dex").file_size>0
     run(align,"-f","-p","4",t/"base.apk",t/"aligned.apk")
     sign=[java,"-jar",bt/"lib/apksigner.jar"]
-    out=dest/"MagnetSwell-2.1.0-Android.apk"
+    out=dest/"MagnetSwell-2.1.1-Android.apk"
     run(*sign,"sign","--ks",ks,"--ks-key-alias","swell","--ks-pass","file:"+str(pw),
         "--min-sdk-version","26","--v2-signing-enabled","true","--v3-signing-enabled","true",
         "--v4-signing-enabled","false","--out",out,t/"aligned.apk")

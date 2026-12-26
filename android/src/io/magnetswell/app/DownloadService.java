@@ -37,6 +37,8 @@ public final class DownloadService extends Service {
     TransferEngine engine;
     volatile boolean ready,foreground,closed;
     volatile int starting;
+    private volatile int pauseGeneration;
+    private volatile long lastTick;
     volatile String issue="";
     private int idle;
     private int lastStart;
@@ -52,11 +54,12 @@ public final class DownloadService extends Service {
         File base=getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
         if(base==null)base=getFilesDir();
         engine=new TransferEngine(new File(getFilesDir(),"jobs"),new File(base,"Swell"),false);
-        loop.execute(()->{try{engine.load();ready=true;}catch(Throwable e){issue="任务列表加载失败，请检查设备存储和 CPU 架构";}});
+        loop.execute(()->{try{engine.load();lastTick=SystemClock.elapsedRealtime();ready=true;}catch(Throwable e){issue="任务列表加载失败，请检查设备存储和 CPU 架构";}});
         loop.scheduleWithFixedDelay(()->{
             if(!ready||closed)return;
             try{
                 tune();engine.tick();checkLists();
+                lastTick=SystemClock.elapsedRealtime();
                 int running=0,waiting=0;long speed=0;
                 for(Job j:engine.queue)if(j.active()){running++;speed+=j.rate;}else if(!j.complete&&!j.paused&&j.waitingNetwork)waiting++;
                 final int count=running+waiting;
@@ -85,13 +88,18 @@ public final class DownloadService extends Service {
         Lookup l=lookups.get(j);
         return l!=null&&j.items.length==0&&j.active()&&engine.boost?l.status:"";
     }
+    boolean delayed(){
+        return ready&&!closed&&SystemClock.elapsedRealtime()-lastTick>12_000;
+    }
     void refresh(Job j,boolean confirm)throws IOException{
         if(confirm)engine.boostPublic(j);else engine.announce(j);
         Lookup l=lookups.get(j);
         if(l!=null&&!l.pending&&SystemClock.elapsedRealtime()-l.started>=30_000)lookups.remove(j);
     }
     private boolean mayFetch(Job j){
-        return !closed&&engine.online&&engine.boost&&engine.queue.contains(j)&&j.active()
+        return !closed&&engine.online&&engine.boost&&prefs.getBoolean("boost",true)
+            &&(!prefs.getBoolean("unmetered",false)||!connectivity.isActiveNetworkMetered())
+            &&engine.queue.contains(j)&&j.active()
             &&j.publicMagnet&&!j.privateTorrent&&j.items.length==0&&j.v1Hash.length()==40;
     }
     private void checkLists(){
@@ -153,7 +161,36 @@ public final class DownloadService extends Service {
         if(foreground){foreground=false;stopForeground(STOP_FOREGROUND_REMOVE);stopSelfResult(lastStart);}
     }
     @Override public void onTimeout(int startId,int type){pauseAll();endForeground();stopSelf();}
-    void pauseAll(){submit(false,()->{for(Job j:engine.queue)if(!j.paused&&!j.complete)engine.pause(j);});}
+    void pauseAll(){
+        // A .torrent can still be on its way from the web or the file picker.
+        // Ignore that stale result even if the user starts another download.
+        pauseGeneration++;
+        submit(false,()->{
+            int failures=0;
+            for(Job j:engine.queue)if(!j.paused&&!j.complete)try{engine.pause(j);}catch(Exception e){failures++;}
+            if(failures>0)say(failures+" 个任务无法保存暂停记录，请检查存储空间");
+        });
+    }
+    static boolean resumable(Job j){
+        return j.paused&&!j.complete&&j.error.isEmpty()&&!(j.choose&&j.items.length>0);
+    }
+    void resumeAll(){
+        boolean any=false;
+        for(Job j:engine.queue)if(resumable(j)){any=true;break;}
+        if(!any){say("没有可批量继续的任务，出错或待选文件的任务请单独处理");return;}
+        submit(true,()->{
+            int started=0,failed=0;
+            for(Job j:engine.queue)if(resumable(j)){
+                try{
+                    engine.resume(j);
+                    if(j.error.isEmpty())started++;else failed++;
+                }catch(Exception e){
+                    failed++;j.paused=true;j.error="恢复失败，请检查文件与剩余空间后重试";
+                }
+            }
+            say("已恢复 "+started+" 个任务"+(failed>0?"，"+failed+" 个需单独重试":""));
+        });
+    }
     interface Action {void run() throws Exception;}
     void submit(boolean active,Action action){
         enqueue(active,action,null);
@@ -170,11 +207,16 @@ public final class DownloadService extends Service {
         }
         starting++;
         if(readFile==null){runAction(action);return;}
+        final int generation=pauseGeneration;
         http.execute(()->{
             try{
+                if(generation!=pauseGeneration){ui.post(()->starting--);return;}
                 Action readyAction=readFile.call();
-                if(!closed)runAction(readyAction);
-            }catch(Exception e){failed(e);ui.post(()->starting--);}
+                if(!closed)runAction(()->{
+                    if(generation==pauseGeneration)readyAction.run();
+                    else say("已取消尚未加入队列的任务");
+                });
+            }catch(Exception e){if(generation==pauseGeneration)failed(e);ui.post(()->starting--);}
         });
     }
     private void failed(Throwable e){
@@ -219,7 +261,7 @@ public final class DownloadService extends Service {
             HttpURLConnection c=(HttpURLConnection)url.openConnection();
             try{
                 c.setConnectTimeout(8000);c.setReadTimeout(12000);c.setInstanceFollowRedirects(false);
-                c.setRequestProperty("User-Agent","MagnetSwell/2.1 (Android)");
+                c.setRequestProperty("User-Agent","MagnetSwell/2.1.1 (Android)");
                 int response=c.getResponseCode();
                 if(redirects&&response>=300&&response<400&&c.getHeaderField("Location")!=null){
                     url=new URL(url,c.getHeaderField("Location"));continue;

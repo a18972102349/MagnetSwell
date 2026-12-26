@@ -8,7 +8,8 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import libtorrent as lt
 
@@ -164,7 +165,8 @@ class DiscoveryTests(unittest.TestCase):
         k = self.e.add(engine.parse_source(self.magnet))['id']
         self.e.act(k, 'pause')
         result = self.e.add(engine.parse_source(data=lt.bencode(data)))
-        self.assertEqual(result, dict(id=k, duplicate=True))
+        self.assertEqual(result, dict(id=k, duplicate=True, supplemented=True, metadataAdded=True,
+                                      sourcesAdded=2, paused=True, done=False))
         self.wait(lambda: self.row()['meta'] and self.row()['state'] == 'paused')
         self.assertEqual(self.row()['webSeedCount'], 1)
         self.assertEqual(self.row()['trackerCount'], 1)
@@ -179,8 +181,165 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual({name for name, _, _ in mirror.hits}, set(mirror.media))
         self.assertEqual(self.row()['received'], sum(map(len, mirror.media.values())))
 
+    def test_explicit_peer_added_while_paused_is_used_without_restart(self):
+        self.cfg['extra'] = False
+        sender = seed.loopback()
+        handle = seed.add(sender, self.source, seed.MEDIA.parent)
+        self.addCleanup(sender.remove_torrent, handle)
+        self.wait(lambda: handle.status().is_seeding and sender.listen_port())
+        k = self.e.add(engine.parse_source(self.magnet))['id']
+        self.e.act(k, 'pause')
+        magnet = self.magnet + '&x.pe=127.0.0.1:' + str(sender.listen_port())
+        result = self.e.add(engine.parse_source(magnet))
+        self.assertEqual(result, dict(id=k, duplicate=True, supplemented=True, metadataAdded=False,
+                                      sourcesAdded=1, paused=True, done=False))
+        self.assertEqual(self.e.add(engine.parse_source(magnet)), dict(id=k, duplicate=True))
+        self.assertEqual(self.row()['state'], 'paused')
+        self.assertFalse(self.row()['meta'])
+        self.assertEqual(self.row()['peers'], 0)
+        self.e.act(k, 'resume')
+        self.wait(lambda: self.row()['state'] == 'done')
+        self.assertEqual(self.row()['received'], seed.VIDEO.stat().st_size + seed.NOTE.stat().st_size)
+
+    def test_manual_mirror_survives_a_missing_fast_checkpoint(self):
+        self.cfg['extra'] = False
+        mirror = self.http(Mirror)
+        mirror.media = {'/LoopbackTest/' + f.name: f.read_bytes() for f in (seed.VIDEO, seed.NOTE)}
+        url = f'http://127.0.0.1:{mirror.server_port}/'
+        k = self.e.add(self.source)['id']
+        self.e.act(k, 'pause')
+        self.e.act(k, 'seed', url)
+        self.assertIn('已在任务中', self.e.act(k, 'seed', url))
+        self.e.close()
+        (self.e.state / (k + '.fast')).unlink(missing_ok=True)
+        self.e = self.open()
+        self.assertEqual(self.row()['state'], 'paused')
+        self.assertEqual(self.row()['webSeedCount'], 1)
+        self.assertFalse(mirror.hits)
+        self.e.act(k, 'resume')
+        self.wait(lambda: self.row()['state'] == 'done')
+        self.assertEqual(self.row()['received'], sum(map(len, mirror.media.values())))
+
+    def test_missing_checkpoints_reimport_preserves_folder_pause_and_selection(self):
+        self.cfg['extra'] = False
+        self.source.file_priorities = [0, 7]
+        k = self.e.add(self.source)['id']
+        folder = self.e.details(k)['folder']
+        self.e.act(k, 'pause')
+        self.e.close()
+        (self.e.state / (k + '.fast')).write_bytes(b'bad checkpoint')
+        (self.e.state / (k + '.start')).unlink()
+        original = Path(folder) / 'LoopbackTest'
+        original.mkdir(exist_ok=True)
+        for path in (seed.NOTE, seed.VIDEO):
+            (original / path.name).write_bytes(path.read_bytes())
+        self.cfg['folder'] = str(self.root / 'changed')
+        self.e = self.open()
+        missing = self.e.summary()['tasks'][0]
+        self.assertEqual(missing['state'], 'error')
+        self.assertTrue(missing['unavailable'])
+        result = self.e.add(engine.parse_source(data=seed.TORRENT.read_bytes()))
+        self.assertTrue(result['recovered'] and result['paused'])
+        self.assertFalse(self.row()['unavailable'])
+        self.assertEqual(self.row()['state'], 'paused')
+        self.assertEqual(self.e.details(k)['folder'], folder)
+        self.assertEqual([f['priority'] for f in self.e.details(k)['files']], [0, 7])
+        self.assertFalse(Path(self.cfg['folder']).exists())
+        self.e.close()
+        self.e = self.open()
+        self.assertEqual(self.row()['state'], 'paused')
+        self.assertEqual(self.row()['size'], seed.VIDEO.stat().st_size)
+        self.e.act(k, 'resume')
+        self.wait(lambda: self.row()['state'] == 'done')
+        self.assertEqual(self.row()['peers'], 0)
+        self.assertEqual((original / seed.VIDEO.name).read_bytes(), seed.VIDEO.read_bytes())
+
+    def test_recovery_uses_current_magnet_consent(self):
+        k = self.e.add(engine.parse_source(self.magnet), public_magnet=True)['id']
+        self.e.act(k, 'pause')
+        self.assertTrue(self.row()['publicMagnet'])
+        self.e.close()
+        for ext in ('.fast', '.start'):
+            (self.e.state / (k + ext)).unlink(missing_ok=True)
+        self.e = self.open()
+        result = self.e.add(engine.parse_source(self.magnet), public_magnet=False)
+        self.assertTrue(result['recovered'] and result['paused'])
+        self.assertFalse(self.row()['publicMagnet'])
+        self.assertNotIn('helpers', self.e.jobs[k])
+        self.e.act(k, 'resume')
+        self.assertEqual(self.row()['trackerCount'], 0)
+
+    def test_invalid_magnet_selection_never_completes_an_empty_task(self):
+        self.cfg['extra'] = False
+        k = self.e.add(engine.parse_source(self.magnet + '&so=3'))['id']
+        with self.e.lock:
+            self.e.add(self.source)
+            self.assertNotEqual(self.row()['state'], 'done')
+        self.wait(lambda: self.row()['needsSelection'])
+        self.assertEqual(self.row()['state'], 'paused')
+        self.assertFalse(self.e.jobs[k]['done'])
+        self.e.close()
+        self.e = self.open()
+        self.assertTrue(self.row()['needsSelection'])
+        self.assertEqual(self.row()['state'], 'paused')
+        self.assertEqual([f['priority'] for f in self.e.details(k)['files']], [0, 0])
+        with self.assertRaisesRegex(ValueError, '勾选文件'):
+            self.e.act(k, 'resume')
+        # A second re-import after losing both checkpoints must permit metadata
+        # retrieval before prompting for a new selection.
+        self.e.close()
+        for ext in ('.fast', '.start'):
+            (self.e.state / (k + ext)).unlink(missing_ok=True)
+        self.e = self.open()
+        self.assertTrue(self.e.add(engine.parse_source(self.magnet))['recovered'])
+        self.assertFalse(self.row()['needsSelection'])
+        self.e.act(k, 'resume')
+        self.e.add(engine.parse_source(data=seed.TORRENT.read_bytes()))
+        self.wait(lambda: self.row()['needsSelection'] and self.e.jobs[k]['paused'])
+        self.e.act(k, 'select', [1])
+        self.wait(lambda: self.row()['state'] == 'paused' and not self.row()['needsSelection'])
+        self.assertEqual(self.row()['size'], seed.VIDEO.stat().st_size)
+        self.e.act(k, 'resume')
+        self.wait(lambda: self.row()['state'] == 'waiting')
+
 
 class BootstrapTests(unittest.TestCase):
+    def test_close_retries_native_checkpoint_that_lags_verified_pieces(self):
+        # Reproduce disk I/O lag without timing a busy real filesystem. The
+        # native session reports a flush, then a snapshot still missing pieces.
+        class Flushed(SimpleNamespace):
+            pass
+
+        class Saved(SimpleNamespace):
+            pass
+
+        with tempfile.TemporaryDirectory(dir=WORK / 'tests') as tmp:
+            e = engine.Engine(tmp, {}, isolated=True)
+            e.end.set()
+            e.worker.join()
+            events = []
+            h = Mock()
+            h.status.return_value = SimpleNamespace(has_metadata=True, num_pieces=45,
+                                                     errc=SimpleNamespace(value=lambda: 0))
+            h.flush_cache.side_effect = lambda: events.append(Flushed(handle=h))
+            snapshots = iter([(30, b'first native snapshot'), (45, b'final native snapshot')])
+
+            def save(flags):
+                count, data = next(snapshots)
+                params = SimpleNamespace(have_pieces=[True]*count, data=data)
+                events.append(Saved(handle=h, params=params))
+
+            h.save_resume_data.side_effect = save
+            e.handles['task'] = h
+            e.session = Mock()
+            e.session.pop_alerts.side_effect = lambda: [events.pop(0)] if events else []
+            with patch.object(lt, 'cache_flushed_alert', Flushed), \
+                    patch.object(lt, 'save_resume_data_alert', Saved), \
+                    patch.object(lt, 'write_resume_data_buf', lambda p: p.data):
+                e.close()
+            self.assertEqual(h.save_resume_data.call_count, 2)
+            self.assertEqual((e.state / 'task.fast').read_bytes(), b'final native snapshot')
+
     def test_tracker_health_across_listener_and_protocol_variants(self):
         unavailable = dict(fails=1, last_error={'value': 10049})
         pending = dict(updating=True)

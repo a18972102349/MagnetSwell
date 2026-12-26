@@ -341,7 +341,7 @@ public final class SearchIndex {
                 connection.setConnectTimeout(remaining(limit));
                 connection.setReadTimeout(remaining(limit));
                 connection.setUseCaches(false);
-                connection.setRequestProperty("User-Agent", "MagnetSwell/2.1 (Android)");
+                connection.setRequestProperty("User-Agent", "MagnetSwell/2.1.1 (Android)");
                 connection.setRequestProperty("Accept-Encoding", "gzip");
                 int code = connection.getResponseCode();
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {

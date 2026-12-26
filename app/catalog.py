@@ -161,7 +161,7 @@ class _SameSiteRedirect(urllib.request.HTTPRedirectHandler):
 
 def _fetch(address, limit=3 << 20):
     req = urllib.request.Request(address, headers={
-        'User-Agent': 'MagnetSwell/2.1', 'Accept-Encoding': 'gzip'})
+        'User-Agent': 'MagnetSwell/2.1.1', 'Accept-Encoding': 'gzip'})
     with urllib.request.build_opener(_SameSiteRedirect()).open(req, timeout=TIMEOUT) as response:
         body = response.read(limit + 1)
         if len(body) <= limit and response.headers.get('Content-Encoding', '').lower() == 'gzip':

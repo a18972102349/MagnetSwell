@@ -41,6 +41,16 @@ def file_plan(info,priorities):
         raise ValueError('请至少选择一个文件')
     return dict(priorities=plan,partial=partial,selectedSize=size)
 
+def restore_plan(job,info,priorities):
+    # A magnet's "so" indices cannot be checked until metadata arrives. An
+    # out-of-range selection leaves every native priority at zero. Libtorrent
+    # considers that "finished", even though the user received no file.
+    try:
+        job.update(file_plan(info,priorities))
+    except ValueError:
+        job.update(priorities=[0]*info.num_files(),selectedSize=0,partial=True,
+                   needsSelection=True,paused=True,done=False)
+
 class Stall:
     def __init__(self,now,position):
         self.position=position
@@ -314,7 +324,7 @@ class Engine:
             p.file_priorities=j['priorities']
             p.piece_priorities=[]
         elif p.ti and p.file_priorities:
-            j.update(file_plan(p.ti,p.file_priorities))
+            restore_plan(j,p.ti,p.file_priorities)
         p.flags &= ~(lt.torrent_flags.auto_managed | lt.torrent_flags.paused | lt.torrent_flags.upload_mode)
         if j.get('paused') or j.get('done'):
             p.flags |= lt.torrent_flags.paused
@@ -330,12 +340,15 @@ class Engine:
         j=self.jobs[k]
         old=h.torrent_file()
         if (old and old.priv()) or k in self.private:
-            return
+            return {}
         active=not (j['paused'] or j['done'])
         private=bool(p.ti and p.ti.priv())
-        if not old and public_magnet and not private:
+        metadata=bool(not old and p.ti)
+        enabled=bool(not old and public_magnet and not private and not j.get('publicMagnet'))
+        count=0
+        if enabled:
             j['publicMagnet']=True
-        if not old and p.ti:
+        if metadata:
             if not set(hashes(h.info_hashes())).issubset(hashes(p.ti.info_hashes())):
                 raise ValueError('新增种子的哈希与任务不匹配')
             if private:
@@ -355,18 +368,19 @@ class Engine:
                 self.adjusting.add(k)
         incoming=bool(p.trackers or p.url_seeds or p.peers or (p.ti and not old))
         if incoming:
+            seeds=set(h.url_seeds())
             for url in p.url_seeds[:32]:
-                if url not in h.url_seeds():
+                if url not in seeds:
                     h.add_url_seed(url)
+                    seeds.add(url)
+                    count+=1
             if not private:
                 known={t['url'] for t in h.trackers()}
                 for url in p.trackers[:128]:
                     if url not in known and len(known)<128:
                         h.add_tracker({'url':url,'tier':len(known)+1})
                         known.add(url)
-                if active:
-                    for peer in p.peers[:25]:
-                        h.connect_peer(peer)
+                        count+=1
             # Update the initial checkpoint as well. In particular a metadata
             # lookup can succeed before libtorrent has a saveable checkpoint.
             path=self.state/(k+'.start')
@@ -376,6 +390,15 @@ class Engine:
                     first=None
             except (OSError,RuntimeError):
                 first=None
+            if not private:
+                known_peers=set(first.peers) if first else set()
+                # A paused libtorrent handle accepts candidates but waits for
+                # resume before connecting. Using only .start here used to
+                # require restarting the app for paused magnets to see x.pe.
+                for peer in dict.fromkeys(p.peers[:25]):
+                    h.connect_peer(peer)
+                    if peer not in known_peers:
+                        count+=1
             if p.ti and (private or not first or not first.ti):
                 if first and not private:
                     merge_sources(p,first)
@@ -392,6 +415,36 @@ class Engine:
             self._announce(k,h,time.monotonic())
         if incoming or public_magnet:
             save_json(self.file,self.jobs)
+        if count or metadata or enabled:
+            return dict(supplemented=True,metadataAdded=metadata,sourcesAdded=count,
+                        paused=j['paused'],done=j['done'])
+        return {}
+
+    def _recover(self,k,p,public_magnet):
+        """Re-import a matching source after both resume checkpoints failed."""
+        old=self.jobs[k]
+        # The configured download directory may have changed since the first
+        # import. Always recheck the old job's bytes and retain its selection.
+        j=dict(old)
+        Path(j['path']).mkdir(exist_ok=True,parents=True)
+        # Re-import is a fresh public-discovery decision. In particular, a
+        # manually pasted replacement magnet may be deliberately unchecked.
+        j.pop('helpers',None)
+        j.update(paused=bool(old['paused'] or old['done']),done=False,
+                 publicMagnet=bool(not p.ti and public_magnet))
+        if p.ti and j.get('priorities'):
+            restore_plan(j,p.ti,j['priorities'])
+        p.save_path=j['path']
+        # A broken fast checkpoint must not override the newly supplied source
+        # on another restart before the next asynchronous save has completed.
+        atomic(self.state/(k+'.start'),lt.write_resume_data_buf(p))
+        (self.state/(k+'.fast')).unlink(missing_ok=True)
+        self._start(k,j,p)
+        self.jobs[k]=j
+        self.errors.pop(k,None)
+        save_json(self.file,self.jobs)
+        return dict(id=k,duplicate=True,supplemented=True,recovered=True,
+                    metadataAdded=bool(p.ti),paused=j['paused'],done=False)
 
     def add(self,p,public_magnet=False):
         hs=hashes(p.ti.info_hashes() if p.ti else p.info_hashes)
@@ -403,8 +456,11 @@ class Engine:
                 if set(hs).intersection(hashes(h.info_hashes())):
                     if not _compatible(h.info_hashes(),p.ti.info_hashes() if p.ti else p.info_hashes):
                         raise ValueError('相同任务的哈希存在冲突')
-                    self._supplement(key,h,p,public_magnet)
-                    return {'id':key,'duplicate':True}
+                    added=self._supplement(key,h,p,public_magnet)
+                    return {'id':key,'duplicate':True,**added}
+            for key in hs:
+                if key in self.jobs and key not in self.handles:
+                    return self._recover(key,p,public_magnet)
             base=Path(self.cfg['folder'])/('CY-'+k[:12])
             base.mkdir(exist_ok=True,parents=True)
             j={'name':p.ti.name() if p.ti else (p.name or k),'path':str(base),'paused':False,
@@ -429,7 +485,7 @@ class Engine:
             flags |= lt.save_resume_flags_t.flush_disk_cache
         h.save_resume_data(flags)
 
-    def _alerts(self,flushing=None):
+    def _alerts(self,flushing=None,checkpoints=None):
         if not self.session:
             return
         for a in self.session.pop_alerts():
@@ -462,6 +518,13 @@ class Engine:
                     if isinstance(a,lt.save_resume_data_alert):
                         try:
                             atomic(self.state/(k+'.fast'),lt.write_resume_data_buf(a.params))
+                            if checkpoints is not None and k in checkpoints:
+                                # Disk completion callbacks can lag both the
+                                # pause and cache-flush alerts under heavy I/O.
+                                # Never synthesize have-bits from memory. Wait
+                                # for libtorrent's own on-disk snapshot.
+                                if sum(a.params.have_pieces)>=checkpoints[k]:
+                                    checkpoints.pop(k)
                         except OSError:
                             self.errors[k]='无法保存续传数据，请检查磁盘空间'
                     if k in self.save_again:
@@ -544,8 +607,11 @@ class Engine:
             j['name']=info.name()
             if not j.get('priorities'):
                 current=h.get_file_priorities()
-                if current and any(current) and (0 in current or 7 in current):
-                    j.update(file_plan(info,current))
+                if current and (0 in current or 7 in current):
+                    restore_plan(j,info,current)
+            if j.get('needsSelection'):
+                j.update(paused=True,done=False)
+                h.pause()
             self.ready.add(k)
         if k in self.adjusting:
             # libtorrent applies priorities asynchronously. Do not let a
@@ -555,7 +621,7 @@ class Engine:
             self.adjusting.discard(k)
             s=h.status(0)
             new=True
-        completed=s.is_finished and not j['done']
+        completed=s.is_finished and not j['done'] and not j.get('needsSelection')
         if completed:
             j['done']=True
             j['paused']=False
@@ -656,7 +722,10 @@ class Engine:
                 err=self.errors.get(k,'') or (s.errc.message() if s and s.errc.value() else '')
                 if err or not s:
                     state='error'
-                elif k in self.adjusting:
+                elif s.has_metadata and j.get('needsSelection'):
+                    state='paused'
+                elif k in self.adjusting or (k not in self.ready and s.has_metadata and
+                                              s.is_finished and not s.total_wanted):
                     state='checking'
                 elif s.has_metadata and s.is_finished:
                     state='done'
@@ -694,6 +763,7 @@ class Engine:
                 if state=='downloading' and s.download_payload_rate>0:
                     eta=max(1,math.ceil((s.total_wanted-s.total_wanted_done)/s.download_payload_rate))
                 rows.append(dict(id=k,name=j['name'],state=state,error=err,meta=bool(s and s.has_metadata),
+                  unavailable=h is None,needsSelection=bool(s and s.has_metadata and j.get('needsSelection')),
                   partial=partial,size=size,received=received,eta=eta,
                   stalled=stalled,trackerCount=len(trackers),trackerOK=ok,trackerFailed=failed,
                   webSeedCount=web,publicMagnet=bool(j.get('publicMagnet')),
@@ -762,6 +832,8 @@ class Engine:
                 self._request_save(k,h)
                 msg='已暂停'
             elif action in ('resume','recheck'):
+                if j.get('needsSelection') and h.status(0).has_metadata:
+                    raise ValueError('磁链指定的文件不存在，请先在详情里重新勾选文件')
                 self.stalls.pop(k,None)
                 self.errors.pop(k,None)
                 j.update(paused=False,done=False)
@@ -832,6 +904,7 @@ class Engine:
                 h.clear_piece_deadlines()
                 h.prioritize_files(choice['priorities'])
                 j.update(choice)
+                j.pop('needsSelection',None)
                 self.adjusting.add(k)
                 self.stalls.pop(k,None)
                 if expand and j['done'] and not j['paused']:
@@ -842,9 +915,13 @@ class Engine:
                 info=h.torrent_file()
                 if not info or info.priv():
                     raise ValueError('请先取得公开种子的文件信息')
-                h.add_url_seed(validate_http(link.strip()))
-                self._request_save(k,h)
-                msg='已添加 HTTP 镜像，数据将按种子校验'
+                # Persist a manually added mirror in .start as well as the
+                # asynchronous .fast snapshot for immediate fallback on exit.
+                p=lt.add_torrent_params()
+                p.ti=info
+                p.url_seeds=[validate_http(link.strip())]
+                result=self._supplement(k,h,p,False)
+                msg='已添加 HTTP 镜像，数据将按种子校验' if result else '此 HTTP 镜像已在任务中'
             elif action=='open':
                 folder=Path(j['path'])
                 if not folder.is_dir():
@@ -1012,7 +1089,14 @@ class Engine:
             # A verified piece may still be queued for writing when the user
             # exits during playback. Wait for disk completion before asking for
             # a fresh snapshot, even if the pause itself had requested a save.
-            flushing={h for h in self.handles.values() if h.status().has_metadata}
+            checkpoints={}
+            flushing=set()
+            for k,h in self.handles.items():
+                status=h.status(0)
+                if status.has_metadata:
+                    flushing.add(h)
+                    if status.num_pieces and not status.errc.value():
+                        checkpoints[k]=status.num_pieces
             for h in flushing:
                 h.flush_cache()
             deadline=time.monotonic()+2
@@ -1023,8 +1107,16 @@ class Engine:
             for k,h in self.handles.items():
                 self._request_save(k,h)
             until=time.monotonic()+4
-            while self.pending and time.monotonic()<until:
-                self._alerts()
-                time.sleep(.04)
+            delay=.04
+            while (self.pending or checkpoints) and time.monotonic()<until:
+                self._alerts(checkpoints=checkpoints)
+                retry=checkpoints.keys()-self.pending
+                if retry:
+                    time.sleep(delay)
+                    delay=min(.4,delay*2)
+                    for k in retry:
+                        self._request_save(k,self.handles[k])
+                elif self.pending:
+                    time.sleep(.04)
             self.handles.clear()
             self.session=None

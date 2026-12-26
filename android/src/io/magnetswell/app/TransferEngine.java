@@ -13,6 +13,24 @@ import org.libtorrent4j.swig.*;
 final class TransferEngine {
     private static final long[] RETRIES={30_000,60_000,120_000,240_000,480_000,900_000};
     private static long clock(){return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());}
+    // StateUpdateAlert owns the native status vector until the listener returns.
+    // Only these Java values may cross over to the service's serial executor.
+    private static final class Snapshot {
+        final TorrentHandle owner;
+        final long time,payload,verified,wanted;
+        final int peers,seeds,rate;
+        final boolean metadata,checking,finished;
+        final String error;
+        Snapshot(TorrentHandle owner,TorrentStatus st){
+            this.owner=owner;time=clock();
+            payload=st.totalPayloadDownload();verified=st.totalWantedDone();wanted=st.totalWanted();
+            peers=st.numPeers();seeds=st.numSeeds();rate=st.downloadPayloadRate();
+            metadata=st.hasMetadata();finished=st.isFinished();
+            TorrentStatus.State state=st.state();
+            checking=state==TorrentStatus.State.CHECKING_FILES||state==TorrentStatus.State.CHECKING_RESUME_DATA;
+            error=st.errorCode().getValue()==0?"":"下载出错 · "+st.errorCode().getMessage();
+        }
+    }
     static final class Item {
         final String path;
         final long size,offset;
@@ -45,6 +63,11 @@ final class TransferEngine {
         volatile Item[] items={};
         volatile BitSet selected;
         volatile TorrentHandle handle;
+        private volatile Snapshot snapshot;
+        private long requestedAt,watchFrom;
+        private volatile long finishingAt;
+        private volatile boolean flushed;
+        private boolean delayed;
         volatile int pieceBytes;
         volatile int trackerCount,webSeedCount,retries;
         volatile boolean publicMagnet,privateTorrent;
@@ -79,6 +102,8 @@ final class TransferEngine {
     private final File meta,base;
     final List<Job> queue = new CopyOnWriteArrayList<>();
     private SessionManager session;
+    private final Map<TorrentHandle,Job> subscriptions=new ConcurrentHashMap<>();
+    private static final long STALE_MS=8_000;
     private long dhtSavedAt,lastReopen;
     private volatile StreamServer streams;
     volatile boolean online=true,boost=true;
@@ -159,11 +184,32 @@ final class TransferEngine {
             params.swig().setDht_state(prior.swig().getDht_state());
         }catch(Exception ignored){}
         dhtSavedAt=clock();
-        params.setPosixDiskIO();
+        // Allow libtorrent to select its threaded disk backend on supported
+        // 64-bit targets. It falls back to POSIX where mmap is unavailable.
+        params.setDefaultDiskIO();
         SessionManager sm=new SessionManager();
         sm.addListener(new AlertListener(){
-            public int[] types(){return new int[]{AlertType.SAVE_RESUME_DATA.swig()};}
+            public int[] types(){return new int[]{AlertType.SAVE_RESUME_DATA.swig(),AlertType.STATE_UPDATE.swig(),AlertType.TORRENT_PAUSED.swig()};}
             public void alert(Alert<?> alert){
+                if(alert instanceof TorrentPausedAlert){
+                    Job j=subscriptions.get(((TorrentPausedAlert)alert).handle());
+                    // libtorrent posts this only after outstanding I/O is done
+                    // and the torrent's file handles have been closed.
+                    if(j!=null&&j.finishingAt!=0)j.flushed=true;
+                    return;
+                }
+                if(alert instanceof StateUpdateAlert){
+                    torrent_status_vector rows=((StateUpdateAlert)alert).swig().getStatus();
+                    for(int i=0;i<rows.size();i++){
+                        torrent_status row=rows.get(i);
+                        TorrentHandle key=new TorrentHandle(row.getHandle());
+                        Job j=subscriptions.get(key);
+                        if(j==null||!j.active())continue;
+                        TorrentHandle owner=j.handle;
+                        if(owner!=null&&owner.equals(key))j.snapshot=new Snapshot(owner,new TorrentStatus(row));
+                    }
+                    return;
+                }
                 if(!(alert instanceof SaveResumeDataAlert))return;
                 SaveResumeDataAlert saved=(SaveResumeDataAlert)alert;
                 try{
@@ -179,6 +225,27 @@ final class TransferEngine {
             }
         });
         sm.start(params);session=sm;
+    }
+    // post_status is asynchronous, including for unchanged torrents which are
+    // absent from libtorrent's regular changed-only state update alerts.
+    private void requestStatus(Job j,long now){
+        long previous=j.requestedAt;
+        Snapshot s=j.snapshot;
+        if(previous!=0&&now-previous<(s!=null&&s.time>=previous?800:STALE_MS))return;
+        j.requestedAt=now;
+        j.handle.swig().post_status(new status_flags_t());
+    }
+    private void watch(Job j,long now){
+        j.watchFrom=now;j.requestedAt=0;j.snapshot=null;j.delayed=false;
+        subscriptions.put(j.handle,j);
+        requestStatus(j,now);
+    }
+    private void detach(Job j){
+        TorrentHandle old=j.handle;
+        if(old==null)return;
+        subscriptions.remove(old);
+        j.handle=null;j.snapshot=null;
+        old.pause();session.remove(old);
     }
     private void checkpointDht(){
         if(session==null||testing||session.dhtNodes()==0)return;
@@ -333,9 +400,7 @@ final class TransferEngine {
             describe(j,ti,raw);
             // This binding does not expose set_metadata. There is no payload to
             // lose on a metadata-only handle. Reopen it from the verified torrent.
-            if(j.handle!=null){
-                TorrentHandle prior=j.handle;j.handle=null;prior.pause();session.remove(prior);
-            }
+            detach(j);
             if(j.choose)j.paused=true;
             if(j.privateTorrent){
                 j.extraTrackers.clear();j.extraSeeds.clear();j.extraPeers.clear();
@@ -450,17 +515,20 @@ final class TransferEngine {
         }
         j.handle.resume();
         if(j.choose&&j.items.length>0)pause(j);
+        else watch(j,clock());
     }
     private void resumeData(Job j){
         if(j.handle!=null&&j.handle.isValid()&&j.items.length>0)
             j.handle.saveResumeData(TorrentHandle.SAVE_INFO_DICT.or_(TorrentHandle.FLUSH_DISK_CACHE));
     }
     void pause(Job j)throws IOException {
+        j.finishingAt=0;
         j.paused=true;j.rate=0;j.peers=0;j.seeds=0;j.diagnosis="";
         if(j.handle!=null){j.handle.pause();resumeData(j);}
         save(j);
     }
     void resume(Job j)throws Exception{
+        j.finishingAt=0;
         j.error="";j.paused=false;j.complete=false;j.waitingNetwork=!online;j.phase="准备中";
         if(online){
             if(j.handle==null)attach(j,null);
@@ -468,7 +536,10 @@ final class TransferEngine {
                 j.handle.swig().clear_error();j.handle.resume();moved(j,clock());j.notBefore=j.lastMove+1600;
                 supplement(j);announce(j);
                 if(!j.privateTorrent)for(String peer:j.extraPeers)j.handle.swig().connect_peer(endpoint(peer).swig());
+                watch(j,clock());
             }
+        }else if(j.handle!=null){
+            j.handle.pause();resumeData(j);j.rate=0;j.peers=0;j.seeds=0;j.diagnosis="";
         }
         save(j);
     }
@@ -483,9 +554,9 @@ final class TransferEngine {
     private void moved(Job j,long now){
         j.retries=0;j.lastMove=now;j.retryAt=now+RETRIES[0];j.diagnosis="";
     }
-    private void retry(Job j,TorrentStatus st,long now){
-        if(st.totalPayloadDownload()!=j.lastBytes||st.totalWantedDone()!=j.lastVerified){
-            j.lastBytes=st.totalPayloadDownload();j.lastVerified=st.totalWantedDone();moved(j,now);
+    private void retry(Job j,Snapshot st,long now){
+        if(st.payload!=j.lastBytes||st.verified!=j.lastVerified){
+            j.lastBytes=st.payload;j.lastVerified=st.verified;moved(j,now);
         }
         if(now<j.lastMove+8000)return;
         if(j.privateTorrent){
@@ -522,7 +593,7 @@ final class TransferEngine {
     void remove(Job j,boolean delete)throws Exception{
         synchronized(j){
             queue.remove(j);
-            if(j.handle!=null){j.handle.pause();session.remove(j.handle);j.handle=null;}
+            detach(j);
             for(String ext:new String[]{".job",".resume",".torrent"})Files.deleteIfExists(data(j,ext).toPath());
             if(delete && j.folder.isDirectory() && j.folder.getCanonicalFile().getParentFile().equals(base.getCanonicalFile()))erase(j.folder);
         }
@@ -535,8 +606,20 @@ final class TransferEngine {
     }
     void tick(){
         long now=clock();
+        boolean stale=false;
         for(Job j:queue)try {
             if(j.paused||j.complete||!j.error.isEmpty())continue;
+            if(j.finishingAt!=0){
+                if(j.flushed){
+                    Snapshot last=j.snapshot;
+                    if(last!=null&&!last.error.isEmpty())j.error=last.error;
+                    else j.complete=true;
+                    pause(j);
+                }else if(now-j.finishingAt>=90_000){
+                    j.error="保存文件超时，请检查存储空间后继续校验";pause(j);
+                }
+                continue;
+            }
             if(!online){
                 if(!j.waitingNetwork&&j.handle!=null){j.handle.pause();resumeData(j);}
                 j.waitingNetwork=true;j.rate=0;j.peers=0;j.seeds=0;j.diagnosis="";continue;
@@ -545,10 +628,20 @@ final class TransferEngine {
             if(j.handle==null)attach(j,null);
             TorrentHandle h=j.handle;
             if(h==null)continue;
-            TorrentStatus st=h.status(true);
-            if(st.errorCode().getValue()!=0){j.error="下载出错 · "+st.errorCode().getMessage();pause(j);continue;}
-            j.peers=st.numPeers();j.seeds=st.numSeeds();j.rate=st.downloadPayloadRate();
-            if(!st.hasMetadata()){
+            requestStatus(j,now);
+            Snapshot st=j.snapshot;
+            if(st!=null&&st.owner!=h)st=null;
+            if(now-(st==null?j.watchFrom:st.time)>=STALE_MS){
+                stale=true;j.delayed=true;
+                j.phase="等待引擎响应";j.diagnosis="状态更新延迟，已保留上次校验进度";
+                j.rate=0;j.seeds=0;j.peers=0;
+                continue;
+            }
+            if(st==null)continue;
+            if(j.delayed){j.delayed=false;moved(j,now);}
+            if(!st.error.isEmpty()){j.error=st.error;pause(j);continue;}
+            j.peers=st.peers;j.seeds=st.seeds;j.rate=st.rate;
+            if(!st.metadata){
                 supplement(j);j.phase="正在获取文件列表";retry(j,st,now);continue;
             }
             if(j.items.length==0){
@@ -571,23 +664,32 @@ final class TransferEngine {
                 h.prioritizeFiles(priorities(j));j.notBefore=now+2000;save(j);resumeData(j);continue;
             }
             supplement(j);
-            boolean checking=st.state()==TorrentStatus.State.CHECKING_FILES||st.state()==TorrentStatus.State.CHECKING_RESUME_DATA;
+            boolean checking=st.checking;
             j.phase=checking?"正在校验":j.rate>0?"下载中":j.peers>0?"已连接节点":"正在寻找节点";
             if(checking)moved(j,now);else retry(j,st,now);
-            if(!checking&&now>j.notBefore){
-                if(st.totalWanted()==0 && j.total>0){
+            if(!checking&&st.time>j.notBefore){
+                if(st.wanted==0 && j.total>0){
                     h.unsetFlags(TorrentFlags.DEFAULT_DONT_DOWNLOAD);
                     h.prioritizeFiles(priorities(j));j.notBefore=now+2000;continue;
                 }
-                j.done=Math.min(j.total,st.totalWantedDone());
-                if(st.isFinished()&&st.totalWanted()>0&&j.done>=j.total){
-                    j.complete=true;pause(j);continue;
+                j.done=Math.min(j.total,st.verified);
+                if(st.finished&&st.wanted>0&&j.done>=j.total){
+                    // The last verified piece may still be in libtorrent's
+                    // write cache. Do not expose the file for export yet.
+                    j.flushed=false;j.finishingAt=now;j.phase="正在保存文件";
+                    j.diagnosis="";j.rate=0;j.peers=0;j.seeds=0;
+                    h.pause();continue;
                 }
             }
-            if(now-j.savedAt>30000){j.savedAt=now;save(j);resumeData(j);}
+            if(now-j.savedAt>30000){
+                j.savedAt=now;save(j);
+                // Keep periodic checkpoints light. Explicit pause still
+                // requests a flushed checkpoint with its original metadata.
+                h.saveResumeData(TorrentHandle.SAVE_INFO_DICT.or_(TorrentHandle.ONLY_IF_MODIFIED));
+            }
         }catch(Exception e){j.error=e instanceof IOException?e.getMessage():"任务异常，请重试";try{pause(j);}catch(Exception ignored){}}
         nodes=session==null?0:(int)session.dhtNodes();
-        if(now-dhtSavedAt>=120_000){dhtSavedAt=now;checkpointDht();}
+        if(!stale&&now-dhtSavedAt>=120_000){dhtSavedAt=now;checkpointDht();}
     }
     String stream(Job j,Item item,String mime)throws IOException{
         if(streams==null)streams=new StreamServer();
@@ -616,6 +718,8 @@ final class TransferEngine {
     void shutdown(){
         if(streams!=null){try{streams.close();}catch(Exception ignored){}streams=null;}
         for(Job j:queue)if(j.handle!=null)try{pause(j);}catch(Exception ignored){}
-        if(session!=null){checkpointDht();session.stop();session=null;}for(Job j:queue)j.handle=null;
+        subscriptions.clear();
+        if(session!=null){checkpointDht();session.stop();session=null;}
+        for(Job j:queue){j.handle=null;j.snapshot=null;}
     }
 }

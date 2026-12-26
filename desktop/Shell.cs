@@ -11,8 +11,8 @@ using Timer = System.Windows.Forms.Timer;
 [assembly: System.Reflection.AssemblyTitle("磁涌")]
 [assembly: System.Reflection.AssemblyCompany("MagnetSwell")]
 [assembly: System.Reflection.AssemblyProduct("磁涌 Windows 客户端")]
-[assembly: System.Reflection.AssemblyVersion("2.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.1.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.1.1.0")]
 
 namespace MagnetSwell {
     sealed class Shell : Form {
@@ -36,7 +36,7 @@ namespace MagnetSwell {
             stop = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\MagnetSwell.Stop." + owner.Id);
             if (!isolated)
                 show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\MagnetSwell.Show.2");
-            Text = isolated ? Title + " 2.1 · 隔离预览" : Title + " 2.1";
+            Text = isolated ? Title + " 2.1.1 · 隔离预览" : Title + " 2.1.1";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Dpi;

@@ -1,12 +1,19 @@
-# 磁涌 MagnetSwell · Android 2.1.0
+# 磁涌 MagnetSwell · Android 2.1.1
 
-安装包为 [MagnetSwell-2.1.0-Android.apk](https://github.com/a18972102349/MagnetSwell/releases/download/v2.1.0/MagnetSwell-2.1.0-Android.apk)，包名为 io.magnetswell.app。支持 Android 9 及以上的 arm64-v8a、armeabi-v7a 和 x86_64 设备。普通安卓手机只需一个 APK。使用手机本机的网络、存储和解码器，无需连接 Windows 版。
+安装包为 [MagnetSwell-2.1.1-Android.apk](https://github.com/a18972102349/MagnetSwell/releases/download/v2.1.1/MagnetSwell-2.1.1-Android.apk)，包名为 io.magnetswell.app。支持 Android 9 及以上的 arm64-v8a、armeabi-v7a 和 x86_64 设备。普通安卓手机只需一个 APK。使用手机本机的网络、存储和解码器，无需连接 Windows 版。
 
-## 从 2.0 升级
+## 从 2.0 或 2.1.0 升级
 
-直接用同签名的 2.1.0 安装包覆盖升级，保留应用数据。请勿卸载旧版。若系统提示签名不一致，请先停止安装，检查安装来源并导出重要文件。
+直接用同签名的 2.1.1 安装包覆盖升级，保留应用数据。请勿卸载旧版。若系统提示签名不一致，请先停止安装，检查安装来源并导出重要文件。
 
 打开下载页，点「继续」恢复旧任务。卡在文件列表的公开磁链可点「增强寻源」，也可直接导入同一哈希的 .torrent 或含其他来源的磁链。旧任务会合并可用来源并保留已下载数据。已获得列表的任务可在右上角菜单中重新寻找节点。
+
+## 下载队列
+
+- 按名称或哈希片段查找任务。「异常」只显示出错任务。列表在设备上筛选，进度更新时保留操作按钮。
+- 「批量操作」作用于全部任务。全部暂停还会取消正在读取、尚未加入队列的种子。「继续已暂停的任务」会跳过已完成、报错和正在等你选择文件的任务。
+- 对内置的七个固定示例，原站种子请求失败时可以改用内置哈希继续寻找节点。来源与文件列表不匹配时停止添加。自定义网址不会猜测资源哈希。
+- 如果引擎长时间未更新状态，界面会提示等待响应并隐藏旧速度。请勿在等待时删除已有文件。下载进度已满后，任务会等待磁盘写入确认，再显示「已完成」。
 
 ## 手机快速试用
 
@@ -42,9 +49,9 @@ python fetch_deps.py
 python build.py
 ```
 
-也可以下载[包含依赖的离线源码包](https://github.com/a18972102349/MagnetSwell/releases/download/v2.1.0/MagnetSwell-2.1.0-Source.zip)。解压后在 `MagnetSwell/android` 目录直接运行 `python build.py`。GitHub 自动生成的 Source code 压缩包与克隆仓库一样需要先获取依赖。
+也可以下载[包含依赖的离线源码包](https://github.com/a18972102349/MagnetSwell/releases/download/v2.1.1/MagnetSwell-2.1.1-Source.zip)。解压后在 `MagnetSwell/android` 目录直接运行 `python build.py`。GitHub 自动生成的 Source code 压缩包与克隆仓库一样需要先获取依赖。
 
-输出位于 build/MagnetSwell-2.1.0-Android.apk。第一次构建会在 private 目录生成自己的本地签名证书和随机口令，后续沿用。请私下备份整个目录，勿公开。分发的源码包不含原安装包的签名私钥，因此自行构建的版本不能直接覆盖安装原包。需要换签名时先另存文件。
+输出位于 build/MagnetSwell-2.1.1-Android.apk。第一次构建会在 private 目录生成自己的本地签名证书和随机口令，后续沿用。请私下备份整个目录，勿公开。分发的源码包不含原安装包的签名私钥，因此自行构建的版本不能直接覆盖安装原包。需要换签名时先另存文件。
 
 ## 验证
 

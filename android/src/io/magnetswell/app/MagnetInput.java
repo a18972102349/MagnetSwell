@@ -31,6 +31,16 @@ final class MagnetInput {
             default:String seed=publisherSeed(hash);return seed.isEmpty()?"":seed+".torrent";
         }
     }
+    static String publisherHash(String address){
+        if(!address.startsWith("https://"))return "";
+        for(String hash:new String[]{"dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c",
+            "08ada5a7a6183aae1e09d831df6748d566095a10","c9e15763f722f23e98a29decdfae341b98d53056",
+            "209c8226b299b308beaf2b9cd3fb49212dbd13ec","43519d14444904f6015e1a0d92018068fb0a49fa",
+            "a3b4136a174e30b121a6bb6ab75b577ea7eda5f3","323a0048d87ca79b68f12a6350a57776b6a3b7fb"}){
+            if(address.equals(publisherTorrent(hash)))return hash;
+        }
+        return "";
+    }
     private static String decode(String s){
         try{return URLDecoder.decode(s.replace("+","%2B"),"UTF-8");}catch(Exception e){return s;}
     }

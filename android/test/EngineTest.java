@@ -23,6 +23,7 @@ import org.libtorrent4j.AddTorrentParams;
 import org.libtorrent4j.SessionManager;
 import org.libtorrent4j.SettingsPack;
 import org.libtorrent4j.TcpEndpoint;
+import org.libtorrent4j.TorrentFlags;
 import org.libtorrent4j.swig.settings_pack;
 
 /**
@@ -184,6 +185,7 @@ public final class EngineTest {
             engine.boost=false;
             check(!engine.eligible(j),"Global tracker switch");
             engine.boost=true;
+            waitFor("Asynchronous bare magnet status",engine,j,5,()->j.phase.equals("正在获取文件列表"));
             j.lastMove-=31000;j.retryAt-=31000;
             engine.tick();
             check(j.retries==1&&!j.diagnosis.isEmpty(),"Stall recovery while waiting on metadata");
@@ -259,12 +261,41 @@ public final class EngineTest {
             TransferEngine.Job j=e.add(magnet,null,"",false);
             check(e.add("",sources("",seed,false),"",true)==j,"Adding matching .torrent should recover stalled magnet");
             check(j.active()&&j.handle!=null&&!j.choose&&j.webSeedCount==1&&j.trackerCount==0,"Active job lost web seed");
-            waitFor("Trackerless HTTP-only payload",e,j,25,()->j.complete);
+            waitFor("Wait for final disk writes",e,j,25,()->j.phase.equals("正在保存文件"));
+            check(!j.complete&&j.percent()<100,"File exposed before final I/O acknowledgement");
+            waitFor("Trackerless HTTP-only payload",e,j,10,()->j.complete);
             check(reads.get()>=2,"Local HTTP seed not used");
             check(Arrays.equals(Files.readAllBytes(j.items[1].locate(j.folder).toPath()),
                     Arrays.copyOfRange(PAYLOAD,FIRST,PAYLOAD.length)),"HTTP web seed data");
             rejects(()->e.add(magnet,null,"",false,true),"Completed duplicate should stay finished");
         }finally{server.stop(0);e.shutdown();}
+    }
+
+    static void delayedCheck() throws Exception {
+        TransferEngine e=init("delayed");
+        try{
+            TransferEngine.Job j=e.add(magnet,null,"",false);
+            waitFor("Initial status notification",e,j,5,()->j.phase.equals("正在获取文件列表"));
+            // Disconnect just this job from the callback table to model a slow native
+            // disk backend. Do not wait eight real seconds or block an alert thread.
+            Field table=TransferEngine.class.getDeclaredField("subscriptions");
+            table.setAccessible(true);
+            ((java.util.Map<?,?>)table.get(e)).remove(j.handle);
+            Field state=TransferEngine.Job.class.getDeclaredField("snapshot");
+            Field watchFrom=TransferEngine.Job.class.getDeclaredField("watchFrom");
+            state.setAccessible(true);watchFrom.setAccessible(true);
+            state.set(j,null);watchFrom.setLong(j,watchFrom.getLong(j)-48_000);
+            j.done=1234;j.rate=98765;j.peers=4;j.seeds=3;j.lastMove-=48000;j.retryAt-=48000;
+            e.tick();
+            check(j.active()&&j.phase.equals("等待引擎响应"),"Missing native events undetected");
+            check(j.done==1234&&j.rate==0&&j.peers==0&&j.seeds==0,"Stale telemetry");
+            check(j.retries==0&&!j.diagnosis.isEmpty(),"Stale job unnecessarily reannounced");
+            e.pause(j);e.resume(j);
+            waitFor("Resubscribed after delay",e,j,5,()->j.phase.equals("正在获取文件列表"));
+            check(j.active()&&j.diagnosis.isEmpty(),"Delay status survived a fresh sample");
+            e.remove(j,false);
+            check(((java.util.Map<?,?>)table.get(e)).isEmpty(),"Leaked removed handle subscription");
+        }finally{e.shutdown();}
     }
 
     static void localCheck() throws Exception {
@@ -311,6 +342,13 @@ public final class EngineTest {
             job.lastMove-=31000;job.retryAt-=31000;
             engine.tick();
             check(job.retries==1&&job.done==FIRST,"Payload stall recovery lost verified pieces");
+            engine.online=false;
+            engine.select(job,(BitSet)job.selected.clone());
+            check(job.waitingNetwork&&!job.active(),"Offline file selection bypassed network gate");
+            waitFor("Selection blocks native transfer offline",null,job,5,
+                    ()->job.handle.getFlags().and_(TorrentFlags.PAUSED).non_zero());
+            engine.online=true;
+            waitFor("File selection after reconnect",engine,job,10,()->job.active()&&job.done==FIRST);
             engine.pause(job);
             check(job.paused && !job.complete && !job.active(), "Paused partial job");
             waitFor("Partial resume data written", null, job, 8, () -> new File(meta("partial"), id + ".resume").length() > 0);
@@ -420,6 +458,7 @@ public final class EngineTest {
         root = Files.createTempDirectory("swell-engine-").toFile();
         try {
             if (args.length == 0 || args[0].equals("sources")) recoveryCheck();
+            if (args.length == 0 || args[0].equals("delay")) delayedCheck();
             if (args.length == 0 || args[0].equals("web")) webCheck();
             if (args.length == 0 || args[0].equals("local")) localCheck();
             if (args.length == 0 || args[0].equals("partial")) pausedCheck();

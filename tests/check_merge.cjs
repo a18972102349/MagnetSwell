@@ -30,7 +30,7 @@ const ui=new Function('document','File','calls',code.slice(0,code.indexOf("docum
   }
   added=refresh=closeModal=notify=()=>{}
   return {config,search,isDownloadInput,openSiteWindow,publicResult,magnetOption,
-          prepare,action,submitText,addBatch,job}
+          prepare,action,submitText,addBatch,job,jobState,filterTasks,addResult,updateMagnetOption}
 `)({querySelector:key=>controls[key]??={}},class File{},calls)
 
 async function checkDownloadUI(){
@@ -63,8 +63,18 @@ async function checkDownloadUI(){
   field.checked=true
   await ui.submitText(a.uri)
   assert.equal(calls.at(-1)[1].publicMagnet,true)
+  const label={hidden:false}
+  field.closest=()=>label
+  ui.updateMagnetOption('b'.repeat(40))
+  assert.equal(field.checked,false,'new input must not inherit consent from another magnet')
+  assert.equal(label.hidden,false)
+  field.checked=true
+  ui.updateMagnetOption(b.uri)
+  assert.equal(field.checked,false)
+  assert.equal(label.hidden,true)
   await ui.submitText(a.uri+'\n'+b.uri)
   assert.doesNotMatch(controls['#modal'].innerHTML,/checked/)
+  field.checked=true
   await ui.addBatch()
   assert.deepEqual(calls.slice(-2).map(([,data])=>data.publicMagnet),[true,false])
   const task={id:'id',state:'metadata',diagnosis:'<x>',metadataStatus:'HTTPS <y>',trackerCount:3,trackerOK:2,trackerFailed:1,webSeedCount:1}
@@ -73,6 +83,42 @@ async function checkDownloadUI(){
   assert.match(ui.job(task),/HTTPS &lt;y&gt;/)
   assert.doesNotMatch(ui.job(task),/<x>|<y>/)
   assert.match(ui.job({...task,publicMagnet:true}),/重新寻源/)
+  const tasks=['paused','error','done','waiting','checking','metadata','downloading'].map((state,i)=>({
+    ...task,id:String(i).repeat(40),state,name:'Ubuntu '+i,meta:state!=='metadata'
+  }))
+  const matches=(tab,q='')=>ui.filterTasks(tasks,tab,q).map(j=>j.state)
+  assert.deepEqual(matches('active'),['waiting','checking','metadata','downloading'])
+  assert.deepEqual(matches('waiting'),['waiting','metadata'])
+  assert.deepEqual(matches('error'),['error'])
+  assert.deepEqual(matches('all',' uBunTu 4 '),['checking'])
+  assert.deepEqual(matches('all','3'.repeat(15)),['waiting'])
+  assert.deepEqual(matches('all','magnet:?xt=urn%3Abtih%3A'+'0'.repeat(40)+'&dn=Movie'),['paused'])
+  assert.deepEqual(matches('done','not-found'),[])
+  const broken={...tasks[1],unavailable:true,name:'<k>',error:'<error>'}
+  assert.match(ui.job(broken),/修复任务/)
+  const reselect=ui.job({...task,state:'paused',meta:true,needsSelection:true})
+  assert.match(reselect,/重新选文件/)
+  assert.doesNotMatch(reselect,/data-act="resume"/)
+  assert.doesNotMatch(ui.job(broken),/data-act="(?:resume|details|open)"|<error>/)
+  ui.jobState.tasks=[broken]
+  await ui.action('recoverJob',broken.id)
+  assert.match(controls['#modal'].innerHTML,/同一哈希/)
+  assert.match(controls['#modal'].innerHTML,/&lt;k&gt;/)
+  assert.match(ui.addResult({duplicate:true}),/没有新的来源/)
+  assert.match(ui.addResult({duplicate:true,supplemented:true,metadataAdded:true,sourcesAdded:2,paused:true}),/补全文件列表.*新增 2.*继续/)
+  assert.match(ui.addResult({duplicate:true,supplemented:true,recovered:true}),/修复原任务/)
+  // Job refresh preserves the controls while progress and diagnostics change.
+  const buttons={writes:0,contains:()=>false,querySelector:()=>null,set innerHTML(value){this.writes++;this.last=value}}
+  const status={},row={firstElementChild:{},querySelector:key=>key==='.btns'?buttons:status}
+  ui.job(task,row)
+  ui.job({...task,trackerOK:3,diagnosis:'等待节点'},row)
+  assert.equal(status.textContent,'等待节点')
+  assert.match(row.firstElementChild.innerHTML,/响应 3/)
+  assert.equal(buttons.writes,1)
+  ui.job({...task,state:'paused'},row)
+  assert.equal(buttons.writes,2)
+  assert.match(buttons.last,/继续/)
+  console.log('Task filters, recovery, duplicate status and stable controls passed')
   const before=calls.length
   await ui.action('askBoost','id')
   assert.equal(calls.length,before)

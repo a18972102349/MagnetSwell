@@ -82,6 +82,7 @@ public final class MainActivity extends Ui {
     void hideKeyboard(){getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);}
     void screen(int to){
         hideKeyboard();page=to;
+        cards.clear();downloadList=null;
         scroller.scrollTo(0,0);body.removeAllViews();nav.removeAllViews();
         String[] ids={"find","sites","download","play"},labels={"搜索","站点","下载","播放"};
         for(int k=0;k<4;k++){
@@ -331,7 +332,7 @@ public final class MainActivity extends Ui {
     }
     void settings(){
         LinearLayout p=col();AlertDialog dlg=sheet("设置",p);
-        add(p,txt("磁涌  MagnetSwell   2.1.0",17,INK,true),0);
+        add(p,txt("磁涌  MagnetSwell   2.1.1",17,INK,true),0);
         add(p,small("Android 版   /   本机下载与播放"),4);
         for(String key:new String[]{"unmetered","boost"}){
             Switch s=add(p,new Switch(this),18);colorSwitch(s);boolean extra=key.equals("boost");
@@ -364,18 +365,24 @@ public final class MainActivity extends Ui {
         extra.setText("增强寻源 · 公开磁链");extra.setTextColor(INK);
         boolean enabled=prefs.getBoolean("boost",true);
         extra.setEnabled(enabled);
-        extra.setChecked(enabled&&!name.isEmpty()&&link.startsWith("magnet:?"));
-        TextView hint=add(p,small(enabled?PUBLIC_HINT:"如需增强寻源，请先在设置中开启「补充公共 Tracker」。"),2);
+        String known=MagnetInput.publisherHash(link);
+        extra.setChecked(enabled&&!name.isEmpty()&&(link.startsWith("magnet:?")||!known.isEmpty()));
+        String disabled="如需增强寻源，请先在设置中开启「补充公共 Tracker」。";
+        String fallbackNote="原站连接失败时，使用内置哈希继续下载。";
+        TextView hint=add(p,small((known.isEmpty()?"":fallbackNote)+(enabled?PUBLIC_HINT:disabled)),2);
         address.addTextChangedListener(new TextWatcher(){
             public void beforeTextChanged(CharSequence s,int st,int count,int after){}
             public void onTextChanged(CharSequence s,int st,int before,int count){}
             public void afterTextChanged(Editable s){
                 extra.setChecked(false);
-                int visibility=s.toString().trim().startsWith("https://")?View.GONE:View.VISIBLE;
+                String value=s.toString().trim();
+                boolean builtIn=!MagnetInput.publisherHash(value).isEmpty();
+                hint.setText((builtIn?fallbackNote:"")+(enabled?PUBLIC_HINT:disabled));
+                int visibility=value.startsWith("https://")&&!builtIn?View.GONE:View.VISIBLE;
                 extra.setVisibility(visibility);hint.setVisibility(visibility);
             }
         });
-        if(link.startsWith("https://")){extra.setVisibility(View.GONE);hint.setVisibility(View.GONE);}
+        if(link.startsWith("https://")&&known.isEmpty()){extra.setVisibility(View.GONE);hint.setVisibility(View.GONE);}
         add(p,small("仅下载有权访问的内容。BT 会使用流量并共享已下载的分片，手机卸载应用时会清除未导出的文件。"),6);
         add(p,button("开始下载",WHITE,INK,()->begin(a,address.getText().toString(),link.contentEquals(address.getText())?name:"",null,false,extra.isChecked())),17);
         add(p,button("先获取列表，再选文件",TEAL,SOFT,()->begin(a,address.getText().toString(),link.contentEquals(address.getText())?name:"",null,true,extra.isChecked())),9);
@@ -390,17 +397,34 @@ public final class MainActivity extends Ui {
         if(s.startsWith("https://")&&prefs.getBoolean("unmetered",false)&&getSystemService(android.net.ConnectivityManager.class).isActiveNetworkMetered()){
             toast("请切换到非计费网络再获取种子");return;
         }
-        dlg.dismiss();filter=0;screen(2);
+        dlg.dismiss();filter=0;transferSearch="";screen(2);
         notifyPermission();
         DownloadService srv=service;
         srv.prepare(()->{
-            byte[] raw=fromFile!=null?DownloadService.read(srv.getContentResolver().openInputStream(fromFile)):
-                s.startsWith("https://")?DownloadService.fetch(s):null;
+            String known=MagnetInput.publisherHash(s);
+            byte[] data=null;
+            if(fromFile!=null)data=DownloadService.read(srv.getContentResolver().openInputStream(fromFile));
+            else if(s.startsWith("https://")){
+                try{data=DownloadService.fetch(s);}
+                catch(IOException ex){if(known.isEmpty())throw ex;}
+                if(data!=null&&!known.isEmpty())CheckedMetadata.clean(data,known);
+            }
+            final byte[] raw=data;
+            final boolean fallback=raw==null&&!known.isEmpty();
+            final String source=fallback?"magnet:?xt=urn:btih:"+known:s;
             return ()->{
                 int before=srv.engine.queue.size();
-                Job j=srv.engine.add(s,raw,name,choose,extra);
+                Job j=srv.engine.add(source,raw,name,choose,extra);
                 if(srv.engine.queue.size()==before)srv.say("已为原任务补充来源"+(j.paused?"，请点继续":""));
-                ui.post(()->{if(!isDestroyed()&&page==2){refreshTransfers(true);if(j.choose&&j.items.length>0)selection(j);}});
+                else if(fallback)srv.say("原站暂不可用，已改用对应的公开磁链");
+                ui.post(()->{if(!isDestroyed()&&page==2){
+                    refreshTransfers(true);
+                    TransferCard target=cards.get(j);
+                    if(target!=null)scroller.post(()->{
+                        if(page==2&&cards.get(j)==target)scroller.smoothScrollTo(0,downloadList.getTop()+target.panel.getTop()-d(12));
+                    });
+                    if(j.choose&&j.items.length>0)selection(j);
+                }});
             };
         });
     }
@@ -410,68 +434,157 @@ public final class MainActivity extends Ui {
             prefs.edit().putBoolean("askedNotice",true).apply();requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},99);
         }
     }
-    String signature="";
+    String transferSearch="";
+    final Map<Job,TransferCard> cards=new IdentityHashMap<>();
+    TextView pendingLabel,emptyLabel,emptyButton,queueTools;
+    LinearLayout emptyPanel;
+    EditText transferQuery;
+    static boolean matchesJob(Job j,String query,int filter){
+        if((filter==1&&j.complete)||(filter==2&&!j.complete)||(filter==3&&j.error.isEmpty()))return false;
+        String key=query.trim().toLowerCase(Locale.ROOT);
+        return key.isEmpty()||j.title.toLowerCase(Locale.ROOT).contains(key)||j.id.contains(key)||
+            j.v1Hash.contains(key)||j.v2Hash.contains(key);
+    }
     void transfers(){
         bar("下载",true);
         activityLabel=add(body,small("正在读取任务…"),8);
-        LinearLayout options=rail(body,17);
-        for(int i=0;i<3;i++){int n=i;wrap(options,chip(new String[]{"全部","未完成","已完成"}[i],i==filter,()->{filter=n;screen(2);}));gap(options,8);}
-        wrap(options,chip("全部暂停",false,()->{if(available())service.pauseAll();}));
-        downloadList=add(body,col(),7);refreshTransfers(true);
+        LinearLayout tools=add(body,row(),13);
+        transferQuery=flex(tools,edit("查找任务名称或哈希",true));
+        transferQuery.setBackground(bg(WHITE,13,LINE));transferQuery.setText(transferSearch);
+        transferQuery.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        transferQuery.setOnEditorActionListener((v,id,e)->{hideKeyboard();return true;});
+        transferQuery.addTextChangedListener(new TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int st,int count,int after){}
+            public void onTextChanged(CharSequence s,int st,int before,int count){}
+            public void afterTextChanged(Editable s){transferSearch=s.toString();refreshTransfers(true);}
+        });
+        gap(tools,8);
+        queueTools=wrap(tools,button("批量操作",TEAL,SOFT,()->{
+            if(!available())return;
+            new AlertDialog.Builder(this).setTitle("全部任务 · 包含筛选外的任务")
+                .setItems(new String[]{"全部暂停","继续已暂停的任务"},(dialog,which)->{
+                    if(!available())return;
+                    if(which==0)service.pauseAll();else {notifyPermission();service.resumeAll();}
+                }).setNegativeButton("取消",null).show();
+        }));
+        LinearLayout options=rail(body,12);
+        String[] labels={"全部","未完成","已完成","异常"};
+        for(int i=0;i<labels.length;i++){
+            int n=i;
+            TextView item=wrap(options,chip(labels[i],i==filter,()->{filter=n;screen(2);}));
+            if(i==filter)options.post(()->((HorizontalScrollView)options.getParent()).scrollTo(item.getLeft()-d(16),0));
+            gap(options,8);
+        }
+        pendingLabel=add(body,small("正在处理任务…"),8);pendingLabel.setVisibility(View.GONE);
+        downloadList=add(body,col(),3);
+        emptyPanel=add(body,panel(),11);pad(emptyPanel,18,30);emptyPanel.setGravity(Gravity.CENTER);
+        Icon down=put(emptyPanel,icon("download",TEAL),60,60,0,0);down.setBackground(bg(SOFT,24,0));
+        emptyLabel=put(emptyPanel,txt("",17,INK,true),AUTO,AUTO,16,0);
+        emptyButton=put(emptyPanel,button("新建下载",INK,MINT,()->{
+            if(!transferSearch.trim().isEmpty()){transferQuery.setText("");return;}
+            if(filter!=0){filter=0;screen(2);return;}
+            task("","");
+        }),AUTO,AUTO,18,0);
+        emptyPanel.setVisibility(View.GONE);
+        refreshTransfers(true);
+    }
+    static void updateText(TextView view,String value){
+        if(!value.contentEquals(view.getText()))view.setText(value);
+        int show=value.isEmpty()?View.GONE:View.VISIBLE;
+        if(view.getVisibility()!=show)view.setVisibility(show);
+    }
+    final class TransferCard {
+        final Job job;
+        final LinearLayout panel,actions;
+        final TextView title,phase,percent,counts,detail,lookup,diagnosis;
+        final ProgressBar progress;
+        int actionState=-1;
+        TransferCard(Job j){
+            job=j;
+            panel=add(downloadList,panel(),11);
+            LinearLayout row=add(panel,row(),0);
+            title=flex(row,limit(txt("",16,INK,true),2));
+            put(row,tap("more",MUTED,"任务选项",()->jobMenu(j)),39,37,0,0);
+            action(row,()->jobMenu(j));
+            LinearLayout info=add(panel,row(),8);
+            phase=flex(info,limit(txt("",13,TEAL,true),2));percent=wrap(info,small(""));
+            progress=put(panel,new ProgressBar(MainActivity.this,null,android.R.attr.progressBarStyleHorizontal),FULL,10,9,0);
+            progress.setMax(1000);
+            detail=add(panel,small(""),8);counts=add(panel,small(""),5);
+            lookup=add(panel,small(""),5);diagnosis=add(panel,small(""),5);
+            actions=add(panel,row(),12);
+        }
+        void update(boolean delayed){
+            Job j=job;
+            boolean active=j.active(),has=j.items.length>0;
+            updateText(title,j.title);
+            updateText(phase,active&&delayed?"等待引擎响应":j.status());
+            phase.setTextColor(j.error.isEmpty()?TEAL:BERRY);
+            updateText(percent,j.total==0?"":j.percent()+"%");
+            progress.setIndeterminate(active&&j.total==0);
+            progress.setProgress(j.total>0?(int)Math.min(1000,1000d*j.done/j.total):0);
+            String speed=active&&!delayed?"    "+bytes(j.rate)+"/s":"";
+            updateText(detail,bytes(j.done)+" / "+(j.total==0?"未知大小":bytes(j.total))+speed);
+            updateText(counts,active&&!delayed?j.peers+" 节点  ·  "+j.seeds+" 做种  ·  "+j.trackerCount+" Tracker  ·  "+j.webSeedCount+" 网页源":"");
+            updateText(lookup,delayed?"":service.metadataStatus(j));
+            String note=j.diagnosis;
+            updateText(diagnosis,active&&!delayed&&!note.isEmpty()?note+(j.retries>0?" · 已重试 "+j.retries+" 次":""):"");
+            boolean pause=!j.paused&&j.error.isEmpty();
+            int state=(has?1:0)|(j.choose?2:0)|(j.complete?4:0)|(pause?8:0)|(j.publicMagnet?16:0)|(j.privateTorrent?32:0);
+            if(actionState==state)return;
+            actionState=state;actions.removeAllViews();
+            if(!j.complete&&!(j.choose&&has)){
+                flex(actions,button(pause?"暂停":"继续",INK,PAPER,()->{
+                    if(!available())return;
+                    TransferEngine engine=service.engine;
+                    if(!pause)notifyPermission();
+                    service.submit(!pause,()->{
+                        if(!engine.queue.contains(j)||j.complete||j.choose&&j.items.length>0)return;
+                        if(pause)engine.pause(j);else engine.resume(j);
+                    });
+                }));
+                gap(actions,9);
+            }
+            if(has)flex(actions,button(j.choose?"选择文件":j.complete?"查看 / 导出文件":"文件与播放",TEAL,SOFT,()->{if(j.choose)selection(j);else fileList(j);}));
+            else if(!j.publicMagnet&&!j.privateTorrent)flex(actions,button("增强寻源",INK,MINT,()->enhance(j)));
+            else flex(actions,button("重新寻源",TEAL,SOFT,()->reannounce(j)));
+        }
     }
     void refreshTransfers(boolean force){
         if(page!=2||downloadList==null||service==null)return;
         if(!service.issue.isEmpty()){activityLabel.setText(service.issue);return;}
         if(!service.ready)return;
         TransferEngine eng=service.engine;
+        boolean delayed=service.delayed();
         int count=0;long speed=0;
-        ArrayList<Job> list=new ArrayList<>();
-        StringBuilder tag=new StringBuilder();
-        for(Job j:eng.queue) {
+        ArrayList<Job> visibleJobs=new ArrayList<>();
+        for(Job j:eng.queue){
             if(j.active()){count++;speed+=j.rate;}
-            if((filter==1&&j.complete)||(filter==2&&!j.complete))continue;
-            list.add(j);tag.append(j.id).append(j.phase).append(j.status()).append(j.rate).append(j.peers).append(j.done).append(j.items.length).append(j.total).append(j.seeds);
-            tag.append(j.trackerCount).append('/').append(j.webSeedCount).append(j.retries).append(j.diagnosis).append(j.publicMagnet).append(service.metadataStatus(j));
+            if(matchesJob(j,transferSearch,filter))visibleJobs.add(j);
         }
-        tag.append("/").append(service.starting);
-        activityLabel.setText(bytes(speed)+"/s   ·   "+count+" 个任务传输中   ·   DHT "+eng.nodes+" 节点");
-        if(!force&&signature.equals(tag.toString()))return;
-        signature=tag.toString();downloadList.removeAllViews();
-        if(service.starting>0)add(downloadList,small("正在处理任务…"),9);
-        if(list.isEmpty()){
-            LinearLayout card=add(downloadList,panel(),11);pad(card,18,30);card.setGravity(Gravity.CENTER);
-            Icon down=put(card,icon("download",TEAL),60,60,0,0);down.setBackground(bg(SOFT,24,0));
-            put(card,txt(filter==2?"暂无已完成的文件":filter==1?"没有未完成的任务":"还没有下载任务",17,INK,true),AUTO,AUTO,16,0);
-            put(card,button("新建下载",INK,MINT,()->task("","")),AUTO,AUTO,18,0);
-            add(downloadList,small("下载完成后，点任务中的文件可另存到手机。退出进程后，重新打开下载页可手动继续。"),16);
+        String progress=delayed?"状态更新延迟，正在等待下载引擎响应":bytes(speed)+"/s   ·   "+count+" 个任务传输中   ·   DHT "+eng.nodes+" 节点";
+        updateText(activityLabel,progress);
+        pendingLabel.setVisibility(service.starting>0?View.VISIBLE:View.GONE);
+        Set<Job> keep=new HashSet<>(visibleJobs);
+        for(Iterator<Map.Entry<Job,TransferCard>> it=cards.entrySet().iterator();it.hasNext();){
+            Map.Entry<Job,TransferCard> entry=it.next();
+            if(!keep.contains(entry.getKey())){downloadList.removeView(entry.getValue().panel);it.remove();}
         }
-        for(Job j:list){
-            LinearLayout card=add(downloadList,panel(),11);
-            LinearLayout row=add(card,row(),0);flex(row,limit(txt(j.title,16,INK,true),2));
-            put(row,tap("more",MUTED,"任务选项",()->jobMenu(j)),39,37,0,0);
-            LinearLayout info=add(card,row(),8);flex(info,limit(txt(j.status(),13,j.error.isEmpty()?TEAL:BERRY,true),2));wrap(info,small(j.percent()+"%"));
-            ProgressBar pb=put(card,new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal),FULL,10,9,0);
-            pb.setMax(1000);pb.setProgress(j.total>0?(int)Math.min(1000,1000d*j.done/j.total):0);
-            if(j.active()&&j.total==0)pb.setIndeterminate(true);
-            add(card,small(bytes(j.done)+" / "+(j.total==0?"未知大小":bytes(j.total))+"    "+(j.active()?bytes(j.rate)+"/s":"")),8);
-            if(j.active()){
-                add(card,small(j.peers+" 节点  ·  "+j.seeds+" 做种  ·  "+j.trackerCount+" Tracker  ·  "+j.webSeedCount+" 网页源"),5);
-                String status=service.metadataStatus(j);
-                if(!status.isEmpty())add(card,small(status),5);
-                if(!j.diagnosis.isEmpty())add(card,small(j.diagnosis+(j.retries>0?" · 已重试 "+j.retries+" 次":"")),5);
+        int index=0;
+        for(Job j:visibleJobs){
+            TransferCard card=cards.get(j);
+            if(card==null){card=new TransferCard(j);cards.put(j,card);}
+            if(downloadList.getChildAt(index)!=card.panel){
+                downloadList.removeView(card.panel);downloadList.addView(card.panel,index);
             }
-            LinearLayout actions=add(card,row(),12);
-            if(!j.complete&&!(j.choose&&j.items.length>0)){
-                boolean pause=!j.paused&&j.error.isEmpty();
-                flex(actions,button(pause?"暂停":"继续",INK,PAPER,()->{
-                    if(available())service.submit(!pause,()->{if(pause)eng.pause(j);else eng.resume(j);});
-                }));
-                gap(actions,9);
-            }
-            if(j.items.length>0)flex(actions,button(j.choose?"选择文件":j.complete?"查看 / 导出文件":"文件与播放",TEAL,SOFT,()->{if(j.choose)selection(j);else fileList(j);}));
-            else if(!j.publicMagnet&&!j.privateTorrent)flex(actions,button("增强寻源",INK,MINT,()->enhance(j)));
-            else flex(actions,button("重新寻源",TEAL,SOFT,()->reannounce(j)));
-            action(row,()->jobMenu(j));
+            card.update(delayed||"等待引擎响应".equals(j.phase));index++;
+        }
+        boolean empty=visibleJobs.isEmpty()&&service.starting==0;
+        emptyPanel.setVisibility(empty?View.VISIBLE:View.GONE);
+        if(empty){
+            boolean query=!transferSearch.trim().isEmpty();
+            updateText(emptyLabel,query?"没有匹配的任务":new String[]{"还没有下载任务","没有未完成的任务","暂无已完成的文件","没有异常任务"}[filter]);
+            updateText(emptyButton,query?"清除搜索":filter!=0?"查看全部":"新建下载");
         }
     }
     void enhance(Job j){

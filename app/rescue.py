@@ -33,7 +33,7 @@ def normalize(source):
     match=LINK.search(uri)
     if not match:
         return uri
-    uri=re.split('[\\r\\n<>"“”]',uri[match.start():],1)[0].strip()
+    uri=re.split('[\\r\\n<>"“”]',uri[match.start():],maxsplit=1)[0].strip()
     if uri[6]=='%':
         uri=unquote(uri)
     parts=[]
@@ -44,7 +44,7 @@ def normalize(source):
         k=k.strip().lower()
         if k=='xt':
             v=re.sub(r'^urn:bt(ih|mh):',lambda m:m[0].lower(),unquote(v),flags=re.I)
-            v=re.split(r'\s',v,1)[0]
+            v=re.split(r'\s',v,maxsplit=1)[0]
             if v.startswith('urn:btih:') and len(v)==41:
                 v=v[:9]+v[9:].upper()
         elif k=='x.pe':
@@ -52,9 +52,13 @@ def normalize(source):
         parts.append(k+'='+v)
     return 'magnet:?'+'&'.join(parts)
 
+# Exact built-in aliases only. Do not follow arbitrary URLs from magnet parameters.
+PUBLISHERS={row['magnet'].split('btih:',1)[1].split('&',1)[0]:row
+            for row,_ in catalog._featured()}
+OFFICIAL_URLS={row['uri']:row for row in PUBLISHERS.values()}
+
 def publisher(digest):
-    return next((r for r in catalog.search('')['items'] if
-                 r['magnet'].startswith('magnet:?xt=urn:btih:'+digest)),None)
+    return PUBLISHERS.get(digest)
 
 def official_mirror(uri,p):
     """Only derive an ISO URL for single-file torrents on known release hosts."""
@@ -76,6 +80,20 @@ class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self,*args):
         return None
 
+def fetch_publisher(expected):
+    match=publisher(expected[0])
+    if not match:
+        raise ValueError('没有匹配的内置来源')
+    req=Request(match['uri'],headers={'User-Agent':'MagnetSwell/2.1.1'})
+    with build_opener(_NoRedirect).open(req,timeout=6) as response:
+        if response.status!=200:
+            raise ValueError('原站未返回种子')
+        result=parse_source(data=response.read(16*1024*1024+1))
+    if result.ti.priv() or not set(expected).issubset(hashes(result.ti.info_hashes())):
+        raise ValueError('原站文件与磁链不匹配')
+    merge_sources(result,parse_source(match['magnet']))
+    return result
+
 def checked(raw,expected):
     # A cache has no authority over announce, nodes, web seeds or save paths.
     # Hash only the original bytes, never re-encode the supplied info dictionary.
@@ -91,7 +109,7 @@ def fetch_checked(expected):
     if not re.fullmatch('[a-f0-9]{40}',digest):
         raise ValueError('仅查询含 v1 哈希的磁链')
     url='https://itorrents.net/torrent/'+digest.upper()+'.torrent'
-    req=Request(url,headers={'User-Agent':'MagnetSwell/2.1','Accept':'application/x-bittorrent'})
+    req=Request(url,headers={'User-Agent':'MagnetSwell/2.1.1','Accept':'application/x-bittorrent'})
     with build_opener(_NoRedirect).open(req,timeout=9) as response:
         if response.status!=200:
             raise ValueError('公共缓存未返回种子')
@@ -112,19 +130,25 @@ class MetadataLookup:
 
     def _eligible(self,k,j):
         e=self.engine
-        if (e.end.is_set() or e.isolated or not e.cfg.get('extra') or not j.get('publicMagnet')
-                or j['paused'] or j['done'] or k in e.private or k in e.errors
+        if (e.end.is_set() or e.isolated or k in e.ready or
+                (k not in PUBLISHERS and not self._cache_allowed(j)) or
+                j['paused'] or j['done'] or k in e.private or k in e.errors
                 or e.jobs.get(k) is not j or k not in e.handles):
             return False
         h=e.handles[k]
         s=h.status(0)
         return not (s.paused or s.errc.value() or s.has_metadata) and h.info_hashes().has_v1()
 
+    def _cache_allowed(self,j):
+        return self.engine.cfg.get('extra') and j.get('publicMagnet')
+
     def annotate(self,tasks):
         with self.engine.lock:
             for row in tasks:
                 rec=self.entries.get(row['id'])
-                row['metadataStatus']=rec['status'] if rec and row['state']=='metadata' and self.engine.cfg.get('extra') else ''
+                row['metadataStatus']=rec['status'] if (rec and row['state']=='metadata' and
+                    self.engine.jobs.get(row['id']) is rec['job'] and
+                    (row['id'] in PUBLISHERS or self._cache_allowed(rec['job']))) else ''
 
     def _watch(self):
         while not self.engine.end.wait(.75):
@@ -154,18 +178,39 @@ class MetadataLookup:
                     expected=hashes(e.handles[k].info_hashes())
                 except RuntimeError:
                     continue
-                rec=self.entries[k]=dict(job=j,next=float('inf'),pending=True,started=time.monotonic(),
+                origin=k in PUBLISHERS and not rec
+                rec=self.entries[k]=dict(job=j,next=float('inf'),pending=True,started=time.monotonic(),origin=origin,
                                          attempt=1+(rec['attempt'] if rec else 0),
-                                         status='正在通过 HTTPS 查询文件列表')
+                                         status='正在从发布站获取文件列表' if origin else '正在通过 HTTPS 查询文件列表')
                 self.running+=1
                 threading.Thread(target=self._lookup,args=(k,rec,expected),daemon=True).start()
 
     def _lookup(self,k,rec,expected):
         e=self.engine
         try:
-            result=fetch_checked(expected)
+            result=None
+            cached=False
             with e.lock:
-                if self._eligible(k,rec['job']) and hashes(e.handles[k].info_hashes())==expected:
+                if not self._eligible(k,rec['job']):
+                    return
+            if rec.get('origin'):
+                try:
+                    result=fetch_publisher(expected)
+                except (OSError,ValueError,RuntimeError):
+                    pass
+            if result is None:
+                # Recheck consent and job identity *after* the first request.
+                with e.lock:
+                    if not self._eligible(k,rec['job']):
+                        return
+                    if not self._cache_allowed(rec['job']):
+                        rec['status']='原站暂不可用，继续从节点获取'
+                        return
+                    rec['status']='正在通过 HTTPS 查询文件列表'
+                cached=True
+                result=fetch_checked(expected)
+            with e.lock:
+                if (not cached or self._cache_allowed(rec['job'])) and self._eligible(k,rec['job']) and hashes(e.handles[k].info_hashes())==expected:
                     e.add(result)
                     rec['status']='文件列表已核验，正在连接节点'
         except Exception:
@@ -175,5 +220,7 @@ class MetadataLookup:
             with e.lock:
                 self.running-=1
                 rec['pending']=False
-                if rec['attempt']<3:
+                if rec['job'].get('paused') and self.entries.get(k) is rec:
+                    del self.entries[k]
+                if rec['attempt']<3 and self._cache_allowed(rec['job']):
                     rec['next']=time.monotonic()+(90 if rec['attempt']==1 else 600)

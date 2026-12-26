@@ -530,17 +530,37 @@ function newTask(value=''){
   $('#uri').focus()
 }
 function updateMagnetOption(value){
-  // Multi-line pastes get their own, initially unchecked batch confirmation.
+  // Consent applies to the displayed input only. Replacing a public magnet
+  // with a different link must never silently opt the new task in.
   const field=$('#publicMagnet'),label=field.closest('label'),text=value.trim()
-  label.hidden=text.includes('\n')||/^https?:\/\//i.test(text)
-  if(label.hidden)field.checked=false
+  field.checked=false
+  label.hidden=/[\r\n]/.test(text)||/^https?:\/\//i.test(text)
 }
-async function added(out){
+function addResult(out,brief=false){
+  if(!out.duplicate)return brief?'已加入':'已加入下载列表'
+  if(out.recovered)return brief?'已修复':out.paused?'已修复原任务，点「继续」校验已有文件':'已修复原任务，将在原目录校验已有文件'
+  if(!out.supplemented)return brief?'已有任务':'任务已存在，没有新的来源。可在「详情」中调整文件选择'
+  const changes=[]
+  if(out.metadataAdded)changes.push('已补全文件列表')
+  if(out.sourcesAdded>0)changes.push('新增 '+out.sourcesAdded+' 个来源')
+  const message=changes.join('，')||'已更新寻源设置'
+  if(brief)return message
+  return '原任务'+message+(out.paused?'，点「继续」恢复下载':out.done?'，已完成的文件会保留':'')
+}
+async function added(request){
+  const serial=activeModal,out=await request
+  if(serial!==activeModal)return refresh()
   taskFilter=''
-  closeModal()
   await refresh()
+  if(serial!==activeModal)return
   route('download')
-  notify(out.duplicate?'已有此任务，可在详情里调整文件选择':'已加入下载列表')
+  const row=$('#taskList')._rows?.get(out.id)
+  if(row){
+    row.scrollIntoView({block:'nearest'})
+    row.classList.add('located')
+    setTimeout(()=>row.classList.remove('located'),4200)
+  }
+  notify(addResult(out))
 }
 async function prepare(item){
   const isFile=item instanceof File
@@ -569,7 +589,7 @@ async function batchInput(inputs,publicMagnet=false){
   if(inputs.length===1){
     const item=inputs[0]
     if(!magnetInput(item))return prepare(item)
-    return added(await api('add',{uri:item.uri,publicMagnet}))
+    return added(api('add',{uri:item.uri,publicMagnet}))
   }
   batch=inputs
   const lines=inputs.map((x,i)=>`<div class="batchRow"><small>${i+1}.</small><span class="cut">${esc(x.name||x.uri)}</span><small id="b${i}">待添加</small></div>`).join('')
@@ -580,7 +600,7 @@ async function addBatch(){
   downloading=true
   const list=batch,opened=activeModal,publicMagnet=allowBoost()
   if($('#publicMagnet'))$('#publicMagnet').disabled=true
-  let cursor=0,count=0,duplicates=0
+  let cursor=0,count=0,duplicates=0,updated=0
   const failures=[]
   $('#batchInfo').textContent='正在添加任务。关闭此窗口将取消尚未开始的项目。'
   $('#batchFoot').innerHTML=btn('close','','停止添加','outline')
@@ -591,9 +611,10 @@ async function addBatch(){
       try{
         if(file&&item.size>16*1024*1024)throw Error('文件超过 16 MB')
         const out=await api(file?'upload':'add',file?item:{uri:item.uri,publicMagnet:publicMagnet&&magnetInput(item)})
-        if(out.duplicate)duplicates++
+        if(out.duplicate&&out.supplemented)updated++
+        else if(out.duplicate)duplicates++
         else count++
-        slot.textContent=out.duplicate?'已存在':'已加入'
+        slot.textContent=addResult(out,true)
       }catch(e){slot.className='danger';slot.textContent=e.message;failures.push(item)}
     }
   }
@@ -601,8 +622,8 @@ async function addBatch(){
   await refresh()
   if(opened!==activeModal)return
   batch=failures
-  $('#batchInfo').textContent=`新增 ${count} 个，已存在 ${duplicates} 个，失败 ${failures.length} 个。`
-  $('#batchFoot').innerHTML=(failures.length?btn('batchRetry','retry','重试失败项','outline'):'')+btn('download','list','查看下载','primary')
+  $('#batchInfo').textContent=`新增 ${count} 个，更新 ${updated} 个，未变化 ${duplicates} 个，失败 ${failures.length} 个。`
+  $('#batchFoot').innerHTML=(failures.length?btn('batchRetry','retry','重试失败项','outline'):'')+btn('showDownloads','list','查看下载','primary')
 }
 function submitText(value){
   const rows=[...new Set(value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean))]
@@ -619,31 +640,78 @@ function clockTime(n){
   return [Math.floor(n/3600),Math.floor(n/60)%60,n%60].slice(n<3600?1:0).map(v=>String(v).padStart(2,'0')).join(':')
 }
 function downloads(){
-  view.innerHTML=`<div class="head manage">${tabs({all:'全部任务',active:'进行中',paused:'已暂停',done:'已完成'},tab,'tab')}<div class="space"></div><input id="taskFilter" type="search" placeholder="筛选任务" aria-label="筛选任务" value="${esc(taskFilter)}">${btn('folder','folder','下载目录','outline')}</div><div class="transferBar" id="transfer"></div><div class="panel" id="taskList"></div><div id="network" class="formhint"></div>`
+  const filters={all:'全部',active:'进行中',waiting:'待寻源',paused:'已暂停',error:'异常',done:'已完成'}
+  view.innerHTML='<div class="head manage">'+tabs(filters,tab,'tab')+'<div class="space"></div>'+
+    '<input id="taskFilter" type="search" maxlength="64000" autocomplete="off" placeholder="任务名或哈希  Ctrl+F" aria-label="按任务名或哈希筛选" value="'+esc(taskFilter)+'">'+
+    btn('folder','folder','下载目录','outline')+'</div><div class="transferBar" id="transfer"></div><div class="panel" id="taskList"></div><div id="network" class="formhint"></div>'
   renderTasks()
 }
 function isActive(j){return !['done','paused','error'].includes(j.state)}
+function waitingForSources(j){
+  return isActive(j)&&j.state!=='checking'&&(!j.meta||j.state==='waiting'||!j.down&&j.stalled>=30)
+}
+function filterTasks(tasks,category,query){
+  const value=query.trim().toLowerCase()
+  const hash=value.replace(/%3a/g,':').match(/urn:bt(?:ih:([\da-f]{40})|mh:1220([\da-f]{64}))/)
+  const needle=hash?(hash[1]||hash[2]):value
+  return tasks.filter(j=>{
+    const matches=category==='active'?isActive(j):category==='waiting'?waitingForSources(j):category==='all'||category===j.state
+    if(!matches)return false
+    return !needle||j.name.toLowerCase().includes(needle)||j.id.toLowerCase().includes(needle)
+  })
+}
+// Reconcile by task ID. A speed tick in one row must not destroy buttons in
+// other rows or move keyboard focus, even when the queue is long.
+function renderRows(list,rows,hasTasks){
+  if(list.querySelector(':active'))return
+  const existing=list._rows??=new Map()
+  if(!rows.length){
+    const state=hasTasks?'filtered':'empty'
+    if(list._empty!==state){
+      list.innerHTML=empty('download',!hasTasks?'还没有下载任务':'没有匹配的任务',!hasTasks?'支持批量磁力链接、BT 哈希和本地种子文件。':'可切换分类或清空筛选。',!hasTasks?btn('new','plus','新建任务','primary'):btn('clearFilter','close','显示全部','outline'))
+      list._empty=state
+      existing.clear()
+    }
+    return
+  }
+  if(list._empty){list.replaceChildren();list._empty=''}
+  const visible=new Set(rows.map(j=>j.id))
+  for(const [id,row] of existing)if(!visible.has(id)){row.remove();existing.delete(id)}
+  let cursor=list.firstElementChild
+  for(const task of rows){
+    let row=existing.get(task.id)
+    if(!row){
+      row=document.createElement('div')
+      row.className='job'
+      row.innerHTML='<div class="metrics"></div><div class="flex"><span class="diagnosis"></span><div class="btns"></div></div>'
+      existing.set(task.id,row)
+    }
+    job(task,row)
+    if(cursor!==row)list.insertBefore(row,cursor)
+    cursor=row.nextElementSibling
+  }
+}
 function renderTasks(){
   const list=$('#taskList')
   if(!list)return
-  const tasks=jobState.tasks
-  const rows=tasks.filter(j=>(tab==='all'||tab===j.state||tab==='active'&&!['done','paused'].includes(j.state))&&j.name.toLowerCase().includes(taskFilter.trim().toLowerCase()))
-  const html=rows.map(job).join('')||empty('download',!tasks.length?'还没有下载任务':'没有匹配的任务',!tasks.length?'支持批量磁力链接、BT 哈希和本地种子文件。':'可切换分类或清空筛选。',!tasks.length?btn('new','plus','新建任务','primary'):btn('clearFilter','close','显示全部','outline'))
-  if(list._last!==html&&!list.querySelector(':active')){
-    const focused=list.contains(document.activeElement)?document.activeElement.dataset:null
-    list.innerHTML=html;list._last=html
-    if(focused)Array.from(list.querySelectorAll('button')).find(x=>x.dataset.act===focused.act&&x.dataset.id===focused.id)?.focus({preventScroll:true})
-  }
-  const active=tasks.filter(isActive),paused=tasks.filter(t=>t.state==='paused')
-  const waiting=active.filter(t=>t.state==='waiting'||t.state==='metadata'||t.stalled>60).length
-  const bar=tasks.length?`<div class="numbers"><span>进行中 <b>${active.length}</b></span><span>等待来源 <b>${waiting}</b></span><span>已完成 <b>${tasks.filter(t=>t.state==='done').length}</b></span></div><div class="space"></div>${active.length?btn('bulkPause','pause','全部暂停','outline'):''}${paused.length?btn('bulkResume','play','全部继续','soft'):''}`:''
+  const tasks=jobState.tasks,rows=filterTasks(tasks,tab,taskFilter)
+  renderRows(list,rows,tasks.length>0)
+  const active=tasks.filter(isActive),paused=tasks.filter(t=>t.state==='paused'&&!(t.meta&&t.needsSelection))
+  const waiting=active.filter(waitingForSources).length,errors=tasks.filter(j=>j.state==='error').length
+  const visible=tab!=='all'||taskFilter.trim()?'<span>匹配 <b>'+rows.length+' / '+tasks.length+'</b></span>':''
+  const bar=tasks.length?'<div class="numbers">'+visible+'<span>进行中 <b>'+active.length+'</b></span><span>待寻源 <b>'+waiting+'</b></span>'+
+    (errors?'<span class="danger">异常 <b>'+errors+'</b></span>':'')+'<span>已完成 <b>'+tasks.filter(t=>t.state==='done').length+'</b></span></div><div class="space"></div>'+
+    (active.length?btn('bulkPause','pause','全部暂停','outline','','暂停整个队列中的 '+active.length+' 个进行中任务'):'')+
+    (paused.length?btn('bulkResume','play','全部继续','soft','','继续整个队列中的 '+paused.length+' 个暂停任务'):''):''
   const t=$('#transfer')
-  if(t._last!==bar){t.innerHTML=bar;t._last=bar}
+  if(t._last!==bar&&!t.querySelector(':active')&&!t.querySelector(':disabled')){t.innerHTML=bar;t._last=bar}
   $('#network').textContent=jobState.port?'DHT 节点 '+jobState.nodes+'　·　BT 端口 '+jobState.port+'　·　下载完成后停止做种':'添加首个任务后启动 BT 引擎'
 }
 function reason(j){
+  if(j.unavailable)return '续传记录无法读取，可重新导入相同哈希的磁链或种子。'
+  if(j.needsSelection&&j.meta)return '磁链选择的文件不存在，请重新勾选文件并应用选择，然后点「继续」。'
   if(j.state==='error')return '请检查目录和可用空间后重试'
-  if(j.state==='paused')return '任务已暂停'
+  if(j.state==='paused')return !j.meta&&j.publicMagnet&&config.extra?'已暂停，继续后会使用增强寻源':'任务已暂停'
   if(j.state==='done')return j.partial?'选中的文件已保存':'文件已保存'
   if(j.state==='checking')return '正在校验本机分片'
   const retry=j.retryIn!=null&&j.stalled>=10?' · '+seconds(j.retryIn)+'后自动找源':''
@@ -665,22 +733,46 @@ function findSources(j){
   if(!j.meta&&!j.publicMagnet)return btn('askBoost','retry','增强寻源','soft',j.id)
   return btn('refresh','retry','重新寻源','soft',j.id,'重新查找节点，刷新间隔至少 30 秒')
 }
-function job(j){
-  const id=j.id,done=j.state==='done',pause=['paused','error'].includes(j.state)
-  const progress=done?'100':Math.min(99.9,j.progress*100).toFixed(1)
-  const info=done?'文件校验完成':size(j.down,true)+'　·　'+j.seeds+' 做种 / '+j.peers+' 连接'
+function job(j,row){
+  const id=j.id,done=j.state==='done'
+  const progress=done?'100':Math.min(99.9,(j.progress||0)*100).toFixed(1)
+  const info=done?'文件校验完成':isActive(j)?size(j.down,true)+'　·　'+j.seeds+' 做种 / '+j.peers+' 连接':''
   const p=Object.keys(positions).reverse().find(k=>k.startsWith(id+'/'))
   const play=p?btn('continuePlay','play','续播 '+clockTime(positions[p]),'soft',p):btn('playJob','play','播放','soft',id)
-  const waiting=isActive(j)&&j.state!=='checking'&&(!j.meta||j.state==='waiting'||j.stalled>=30)
-  return `<div class="job">
-    <div class="titleline">${ico('file')}<strong class="cut" title="${esc(j.name)}">${esc(j.name)}</strong><div class="space"></div>${j.partial?'<span class="badge subset">部分文件</span>':''}<span class="badge ${j.state}">${states[j.state]}</span></div>
+  const waiting=waitingForSources(j)
+  const stats=`<div class="titleline">${ico('file')}<strong class="cut" title="${esc(j.name)}">${esc(j.name)}</strong><div class="space"></div>${j.partial?'<span class="badge subset">部分文件</span>':''}<span class="badge ${j.state}">${states[j.state]}</span></div>
     <div class="flex"><b>${progress}%</b><span>${j.received?size(j.received):'0 B'} / ${size(j.size)}</span><span>${info}</span></div>
     <div class="line"><i style="width:${progress}%"></i></div>
     ${j.error?'<div class="warning">'+esc(j.error)+'</div>':''}
-    ${waiting?sourceStats(j):''}
-    <div class="flex"><span class="diagnosis">${esc(reason(j))}</span>
-      <div class="btns">${waiting?findSources(j):''}${done?'':btn(pause?'resume':'pause',pause?'play':'pause',pause?'继续':'暂停','outline',id)}${j.meta?play:''}${btn('details','list','详情','outline',id)}${btn('open','folder','','icon',id,'打开文件夹')}${btn('remove','trash','','icon danger',id,'移除任务')}</div>
-    </div></div>`
+    ${waiting?sourceStats(j):''}`
+  let actions=''
+  if(j.unavailable)actions=btn('recoverJob','retry','修复任务','soft',id)
+  else if(j.meta&&j.needsSelection)actions=btn('details','list','重新选文件','soft',id)
+  else{
+    if(waiting)actions+=findSources(j)
+    if(j.state==='error')actions+=btn('resume','retry','重试','soft',id)
+    else if(j.state==='paused')actions+=btn('resume','play','继续','outline',id)
+    else if(!done)actions+=btn('pause','pause','暂停','outline',id)
+    if(j.meta&&j.state!=='error')actions+=play
+    actions+=btn('details','list','详情','outline',id)+btn('open','folder','','icon',id,'打开文件夹')
+  }
+  actions+=btn('remove','trash','','icon danger',id,'移除任务')
+  const diagnosis=reason(j)
+  if(!row)return stats+esc(diagnosis)+actions
+  if(row._stats!==stats){row.firstElementChild.innerHTML=stats;row._stats=stats}
+  if(row._reason!==diagnosis){row.querySelector('.diagnosis').textContent=diagnosis;row._reason=diagnosis}
+  if(row._actions!==actions){
+    const controls=row.querySelector('.btns')
+    if(controls.querySelector(':disabled'))return
+    const old=controls.contains(document.activeElement)?document.activeElement.dataset:null
+    controls.innerHTML=actions;row._actions=actions
+    if(old){
+      const buttons=Array.from(controls.querySelectorAll('button'))
+      const target=buttons.find(x=>x.dataset.act===old.act&&x.dataset.id===old.id)||
+        buttons.find(x=>['pause','resume'].includes(x.dataset.act))||buttons.find(x=>x.dataset.act==='details')
+      target?.focus({preventScroll:true})
+    }
+  }
 }
 function liveStats(j){
   const hint=!j.meta?'可导入同一资源的 .torrent 文件。':!detail.files.some(f=>f.media)?'未发现可直接播放的音视频。':j.state==='waiting'&&!detail.private?'可添加同一资源的 HTTP 镜像。':''
@@ -706,10 +798,10 @@ function showPicker(info,preview){
   const intro=preview?`<div class="detailstats"><span>共 ${info.files.length} 个文件</span><span>HTTP 镜像 ${info.mirrors}</span><span>${info.private?'私有种子':'公开种子'}</span><span>磁盘可用 ${size(jobState.free)}</span></div>`:`<div id="liveStats">${liveStats(j)}</div>`
   const buttons=preview?btn('close','','取消','outline')+btn('saveChoice','download','开始下载','primary'):
     btn('copyJob','link','复制磁链','outline')+
-    (j.meta?btn('recheck','','校验文件','outline',j.id):'')+
+    (j.meta&&!j.needsSelection?btn('recheck','','校验文件','outline',j.id):'')+
     (j.meta&&!info.private?btn('seed','','添加镜像','outline',j.id):'')+
     (!j.meta&&!j.publicMagnet&&isActive(j)?btn('refresh','retry','刷新已有来源','outline',j.id):'')+
-    (j.state==='done'?btn('open','folder','打开目录','primary',j.id):isActive(j)?findSources(j):btn('resume','play','继续','primary',j.id))
+    (j.meta&&j.needsSelection?'':j.state==='done'?btn('open','folder','打开目录','primary',j.id):isActive(j)?findSources(j):j.state==='error'?btn('resume','retry','重试','primary',j.id):btn('resume','play','继续','primary',j.id))
   const tools=info.files.length?`<div class="picktools">${btn('pickAll','','全选','outline')}${btn('pickNone','','清空','outline')}${info.files.some(f=>f.media)?btn('pickMedia','video','仅音视频','soft'):''}<input id="fileFilter" type="search" placeholder="筛选文件名" aria-label="筛选文件名"></div><div class="files" id="fileList"></div><div class="flex pickBottom"><b id="subtotal"></b><div class="space"></div>${!preview?btn('saveChoice','','应用选择','primary'):''}</div>`:''
   popup(preview?'选择下载文件':info.name,`${intro}${preview?'<h3 class="pickTitle">'+esc(info.name)+'</h3>':''}${tools}<p class="formhint" style="overflow-wrap:anywhere">保存到 ${esc(info.folder||config.folder)}</p>${preview?'<p class="formhint">下载时会共享已有分片，下载完成后停止做种。</p>':''}<div class="footer">${buttons}</div>`,'wide')
   const selected=new Set(info.files.filter(f=>f.priority!==0).map(f=>f.i))
@@ -773,7 +865,7 @@ async function saveChoice(){
   const {info,preview,selected}=choice
   const indices=Array.from(selected)
   if(!indices.length)throw Error('请至少选择一个文件')
-  if(preview)return added(await api('commit',{draft:info.draft,selected:indices}))
+  if(preview)return added(api('commit',{draft:info.draft,selected:indices}))
   return operate(info.id,'select',indices)
 }
 function localPlay(i){
@@ -785,12 +877,17 @@ function localPlay(i){
   player('/media/'+detail.id+'/'+i,f.name,true)
 }
 async function operate(id,op,link=''){
+  const serial=activeModal
   const ans=await api('act',{id,op,link})
   if(op==='remove')for(const k in positions)if(k.startsWith(id+'/'))delete positions[k]
-  closeModal();notify(ans.message);await refresh()
+  if(serial===activeModal){
+    if(modal.open)closeModal()
+    notify(ans.message)
+  }
+  await refresh()
 }
 async function bulk(pause){
-  const rows=jobState.tasks.filter(t=>pause?isActive(t):t.state==='paused')
+  const rows=jobState.tasks.filter(t=>pause?isActive(t):t.state==='paused'&&!(t.meta&&t.needsSelection))
   let success=0
   for(const j of rows){
     try{await api('act',{id:j.id,op:pause?'pause':'resume'});success++}catch{}
@@ -914,7 +1011,7 @@ function settings(){
   <p>开启增强寻源后，${boostNotice}</p></div>
   <div class="panel settings"><h2>${ico('search')}搜索来源</h2><p>在左侧「磁力网站」里可切换站点、管理来源和添加更多接口。此处保留首选 Torznab，适合连接 Jackett 或 Prowlarr。</p>${field('Torznab 接口地址','url','type="url" placeholder="http://127.0.0.1:9696/1/api"')}${secret('API Key','key')}</div>
   <div class="panel settings"><h2>${ico('stream')}磁力云播</h2><p>仅在主动提交时使用 Real-Debrid。账户需具备相关权限。<a href="https://real-debrid.com/apitoken" target="_blank" rel="noopener noreferrer">获取个人令牌 ↗</a></p>${secret('Real-Debrid 令牌','token')}<p>令牌和 API Key 通过 Windows 用户账户加密保存在本机。</p></div>
-  <div class="flex"><button class="primary">保存设置</button>${btn('reloadConfig','','撤销修改','outline')}<div class="space"></div><small>磁涌 2.1.0 · Windows 客户端 · libtorrent ${esc(version)} · <a href="/licenses" target="_blank" rel="noopener">第三方许可</a></small></div></form>`
+  <div class="flex"><button class="primary">保存设置</button>${btn('reloadConfig','','撤销修改','outline')}<div class="space"></div><small>磁涌 2.1.1 · Windows 客户端 · libtorrent ${esc(version)} · <a href="/licenses" target="_blank" rel="noopener">第三方许可</a></small></div></form>`
 }
 function applyData(data){updateSources(data);config=data.config;version=data.version;stars=data.favorites;positions=data.positions||{};if(data.warning)notify(data.warning)}
 async function saveSettings(form){
@@ -971,9 +1068,10 @@ async function action(a,id){
     case 'bulkPause':case 'bulkResume':return bulk(a==='bulkPause')
     case 'clearFilter':taskFilter='';tab='all';return downloads()
     case 'batchGo':return addBatch()
-    case 'batchRetry':return batchInput(batch)
+    case 'batchRetry':return batchInput(batch,allowBoost())
+    case 'showDownloads':taskFilter='';return route('download')
     case 'tryPrepare':return prepare(focusItem)
-    case 'commitOnly':return added(await api('commit',{draft:id,publicMagnet:allowBoost()}))
+    case 'commitOnly':return added(api('commit',{draft:id,publicMagnet:allowBoost()}))
     case 'saveChoice':return saveChoice()
     case 'pickAll':case 'pickNone':case 'pickMedia':
       choice.selected=new Set(choice.info.files.filter(f=>a==='pickAll'||a==='pickMedia'&&f.media).map(f=>f.i))
@@ -1004,6 +1102,13 @@ async function action(a,id){
     case 'playJob':case 'details':return details(id,a==='playJob')
     case 'local':return localPlay(id)
     case 'priority':return operate(detail.id,'priority',id)
+    case 'recoverJob':{
+      const j=jobState.tasks.find(t=>t.id===id)
+      if(!j?.unavailable)throw Error('任务状态已变化，请刷新后重试')
+      return popup('修复下载任务',`<h3 class="pickTitle">${esc(j.name)}</h3><p class="formhint">资源哈希 <code>${esc(j.id)}</code></p>
+        <p class="note">请重新导入同一哈希的种子或磁链。匹配后沿用原目录和文件选择，已有分片会重新校验。哈希不同会创建独立任务。私有资源请导入原站种子。</p>
+        <div class="footer">${btn('close','','取消','outline')}${btn('new','link','粘贴磁链','outline')}${btn('pick','file','导入种子','primary')}</div>`)
+    }
     case 'remove':return confirmAction('移除下载任务','将清除任务记录和续传信息，已下载的文件会留在原目录。','移除任务','removeOk',id,'danger outline')
     case 'removeOk':return operate(id,'remove')
     case 'askBoost':
@@ -1025,7 +1130,10 @@ async function action(a,id){
 async function run(el,fn){
   if(el?.disabled)return
   if(el)el.disabled=true
-  try{await fn()}catch(e){notify(e.message)}finally{if(el)el.disabled=false}
+  try{await fn()}catch(e){notify(e.message)}finally{
+    if(el)el.disabled=false
+    if(page==='download'&&el?.closest('#taskList,#transfer'))renderTasks()
+  }
 }
 document.addEventListener('click',e=>{
   const b=e.target.closest('button[data-act]')
@@ -1087,6 +1195,12 @@ document.addEventListener('paste',e=>{
 })
 document.addEventListener('keydown',e=>{
   if(stopped)return
+  if(!modal.open&&page==='download'&&e.ctrlKey&&e.key.toLowerCase()==='f'){
+    e.preventDefault()
+    $('#taskFilter').focus()
+    $('#taskFilter').select()
+    return
+  }
   if(!modal.open&&e.ctrlKey&&e.key.toLowerCase()==='k'){
     e.preventDefault()
     if(page!=='search')route('search')

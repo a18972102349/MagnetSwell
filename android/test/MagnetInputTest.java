@@ -30,6 +30,12 @@ public class MagnetInputTest {
         ok(MagnetInput.normalize("thunder://bad").isEmpty());
         ok(MagnetInput.normalize("https://example.org/test.torrent").equals("https://example.org/test.torrent"));
         ok(MagnetInput.normalize("abcdefghijklmnopqrstuvwxyz234567").equals("magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"));
+        for(String digest:new String[]{hash,"a3b4136a174e30b121a6bb6ab75b577ea7eda5f3","323a0048d87ca79b68f12a6350a57776b6a3b7fb"}){
+            String url=MagnetInput.publisherTorrent(digest);
+            ok(MagnetInput.publisherHash(url).equals(digest));
+            ok(MagnetInput.publisherHash(url+"?other=1").isEmpty());
+            ok(MagnetInput.publisherHash(url.replace("https://","https://example.invalid/")).isEmpty());
+        }
         System.out.println("MagnetInput OK: "+checks);
     }
 }
