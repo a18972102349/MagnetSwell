@@ -37,9 +37,9 @@ class RecoveryTests(unittest.TestCase):
 
     def test_backoff_then_progress(self):
         self.tick(0)
-        self.tick(299)
+        self.tick(29)
         self.h.force_reannounce.assert_not_called()
-        for count,when in enumerate([300,900,2100,3900,5700],1):
+        for count,when in enumerate([30,120,300,600,1200,2400,4200,6000],1):
             self.tick(when-1)
             self.assertEqual(self.h.force_reannounce.call_count,count-1)
             self.tick(when)
@@ -49,11 +49,11 @@ class RecoveryTests(unittest.TestCase):
         self.h.force_reannounce.assert_called_with()
         self.s.has_metadata=True
         self.s.state=lt.torrent_status.downloading
-        self.tick(5800)
+        self.tick(6100)
         self.assertEqual(self.e.stalls['k'].retries,0)
         self.s.total_payload_download=32768
-        self.tick(5900)
-        self.assertEqual(self.e.stalls['k'].next,6200)
+        self.tick(6200)
+        self.assertEqual(self.e.stalls['k'].next,6230)
 
     def test_private_disabled_paused_and_dht_disabled(self):
         self.tick(0)
@@ -73,6 +73,28 @@ class RecoveryTests(unittest.TestCase):
         self.tick(2300)
         self.h.force_reannounce.assert_called_once_with()
         self.h.force_dht_announce.assert_not_called()
+
+    def test_network_switch_reconnects_stalls_without_rebinding_healthy_sockets(self):
+        self.tick(0)
+        self.tick(30)
+        self.e.session=Mock()
+        self.e.session.listen_port.return_value=0
+        self.e.session.is_listening.return_value=True
+        self.e.nodes=0
+        self.e.last_rebind=0
+        self.e.network_changed=True
+        self.e._network_tick(50)
+        self.assertEqual(self.e.stalls['k'].next,60)
+        self.tick(59)
+        self.h.force_reannounce.assert_called_once_with()
+        self.tick(60)
+        self.assertEqual(self.h.force_reannounce.call_count,2)
+        self.e._network_tick(120)
+        self.e.session.reopen_network_sockets.assert_not_called()
+        self.e.session.is_listening.return_value=False
+        self.e._network_tick(125)
+        self.e._network_tick(135)
+        self.e.session.reopen_network_sockets.assert_called_once_with(0)
 
 
 class SelectionTests(unittest.TestCase):

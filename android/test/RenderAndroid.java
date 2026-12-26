@@ -11,6 +11,17 @@ import org.robolectric.annotation.*;
 @Config(sdk=35,qualifiers="zh-rCN-w384dp-h800dp-xhdpi",manifest=Config.NONE)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class RenderAndroid {
+  static android.widget.CheckBox checkbox(View v){
+    if(v instanceof android.widget.CheckBox)return (android.widget.CheckBox)v;
+    if(v instanceof android.view.ViewGroup){
+      android.view.ViewGroup g=(android.view.ViewGroup)v;
+      for(int i=0;i<g.getChildCount();i++){
+        android.widget.CheckBox c=checkbox(g.getChildAt(i));
+        if(c!=null)return c;
+      }
+    }
+    return null;
+  }
   @Test public void drawPages() throws Exception {
     DownloadService srv=Robolectric.buildService(DownloadService.class).create().get();
     srv.loop.submit(()->{}).get();
@@ -41,7 +52,13 @@ public class RenderAndroid {
     a.screen(1);a.sourcesSet(false);a.screen(0);
     Assert.assertEquals(15,a.count());
     a.task("","");
-    org.robolectric.shadows.ShadowDialog.getLatestDialog().dismiss();
+    Dialog dialog=org.robolectric.shadows.ShadowDialog.getLatestDialog();
+    Assert.assertFalse(checkbox(dialog.getWindow().getDecorView()).isChecked());
+    dialog.dismiss();
+    a.task("magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c","Big Buck Bunny");
+    dialog=org.robolectric.shadows.ShadowDialog.getLatestDialog();
+    Assert.assertTrue(checkbox(dialog.getWindow().getDecorView()).isChecked());
+    dialog.dismiss();
     a.service=null;
     srv.onDestroy();
   }

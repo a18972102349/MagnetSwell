@@ -8,6 +8,8 @@ import android.widget.Toast;
 import java.io.*;
 import java.net.*;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.*;
 import static io.magnetswell.app.TransferEngine.Job;
 
@@ -18,6 +20,17 @@ public final class DownloadService extends Service {
     private final Local binder=new Local();
     private final Handler ui=new Handler(Looper.getMainLooper());
     final ScheduledExecutorService loop=Executors.newSingleThreadScheduledExecutor();
+    final ExecutorService http=Executors.newFixedThreadPool(3);
+    private Network previous;
+    private boolean networkSeen;
+    private static class Lookup {
+        int attempts;
+        long next,started;
+        boolean pending;
+        volatile String status="";
+    }
+    private final Map<Job,Lookup> lookups=new ConcurrentHashMap<>();
+    private int inFlight;
     private NotificationManager notes;
     private ConnectivityManager connectivity;
     SharedPreferences prefs;
@@ -43,7 +56,7 @@ public final class DownloadService extends Service {
         loop.scheduleWithFixedDelay(()->{
             if(!ready||closed)return;
             try{
-                tune();engine.tick();
+                tune();engine.tick();checkLists();
                 int running=0,waiting=0;long speed=0;
                 for(Job j:engine.queue)if(j.active()){running++;speed+=j.rate;}else if(!j.complete&&!j.paused&&j.waitingNetwork)waiting++;
                 final int count=running+waiting;
@@ -61,8 +74,63 @@ public final class DownloadService extends Service {
         },500,1000,TimeUnit.MILLISECONDS);
     }
     void tune(){
-        engine.online=connectivity.getActiveNetwork()!=null&&(!prefs.getBoolean("unmetered",false)||!connectivity.isActiveNetworkMetered());
+        Network current=connectivity.getActiveNetwork();
+        engine.online=current!=null&&(!prefs.getBoolean("unmetered",false)||!connectivity.isActiveNetworkMetered());
         engine.boost=prefs.getBoolean("boost",true);
+        Network allowed=engine.online?current:null;
+        if(networkSeen&&allowed!=null&&!Objects.equals(previous,allowed))engine.changedNetwork();
+        networkSeen=true;previous=allowed;
+    }
+    String metadataStatus(Job j){
+        Lookup l=lookups.get(j);
+        return l!=null&&j.items.length==0&&j.active()&&engine.boost?l.status:"";
+    }
+    void refresh(Job j,boolean confirm)throws IOException{
+        if(confirm)engine.boostPublic(j);else engine.announce(j);
+        Lookup l=lookups.get(j);
+        if(l!=null&&!l.pending&&SystemClock.elapsedRealtime()-l.started>=30_000)lookups.remove(j);
+    }
+    private boolean mayFetch(Job j){
+        return !closed&&engine.online&&engine.boost&&engine.queue.contains(j)&&j.active()
+            &&j.publicMagnet&&!j.privateTorrent&&j.items.length==0&&j.v1Hash.length()==40;
+    }
+    private void checkLists(){
+        for(Job j:lookups.keySet())if(!engine.queue.contains(j)||j.items.length>0)lookups.remove(j);
+        if(!engine.online||!engine.boost)return;
+        long now=SystemClock.elapsedRealtime();
+        for(Job j:engine.queue){
+            if(inFlight>=2)break;
+            if(!mayFetch(j))continue;
+            Lookup l=lookups.computeIfAbsent(j,k->new Lookup());
+            if(l.pending||l.attempts>=3||now<l.next)continue;
+            l.attempts++;l.started=now;l.pending=true;inFlight++;
+            l.status="正在通过 HTTPS 查询文件列表";
+            http.execute(()->{
+                byte[] raw=null;
+                try{
+                    String hash=j.v1Hash;
+                    String url=MagnetInput.publisherTorrent(hash);
+                    if(!url.isEmpty()&&mayFetch(j)){
+                        try{
+                            byte[] official=fetch(url,false);
+                            CheckedMetadata.clean(official,hash);
+                            raw=official;
+                        }catch(IOException ignored){}
+                    }
+                    if(raw==null&&mayFetch(j))raw=CheckedMetadata.clean(
+                        fetch("https://itorrents.net/torrent/"+hash.toUpperCase(Locale.ROOT)+".torrent",false),hash);
+                }catch(Exception ignored){}
+                final byte[] result=raw;
+                if(!closed)try{loop.execute(()->{
+                    inFlight--;l.pending=false;
+                    l.next=SystemClock.elapsedRealtime()+(l.attempts==1?90_000:600_000);
+                    l.status="公共缓存未命中或不可用，继续从节点获取";
+                    if(result!=null&&mayFetch(j))try{
+                        tune();engine.supplyMetadata(j,result);
+                    }catch(Exception ignored){}
+                });}catch(RejectedExecutionException ignored){}
+            });
+        }
     }
     private Notification note(String status){
         Intent show=new Intent(this,MainActivity.class).putExtra("downloads",true)
@@ -88,6 +156,12 @@ public final class DownloadService extends Service {
     void pauseAll(){submit(false,()->{for(Job j:engine.queue)if(!j.paused&&!j.complete)engine.pause(j);});}
     interface Action {void run() throws Exception;}
     void submit(boolean active,Action action){
+        enqueue(active,action,null);
+    }
+    void prepare(Callable<Action> readFile){
+        enqueue(true,null,readFile);
+    }
+    private void enqueue(boolean active,Action action,Callable<Action> readFile){
         if(!ready||closed){say(issue.isEmpty()?"任务列表加载中，请稍后重试":issue);return;}
         if(active){
             idle=0;
@@ -95,10 +169,22 @@ public final class DownloadService extends Service {
             catch(Exception e){say("无法启动前台下载，请保持应用在前台并重试");return;}
         }
         starting++;
+        if(readFile==null){runAction(action);return;}
+        http.execute(()->{
+            try{
+                Action readyAction=readFile.call();
+                if(!closed)runAction(readyAction);
+            }catch(Exception e){failed(e);ui.post(()->starting--);}
+        });
+    }
+    private void failed(Throwable e){
+        if(!closed)say(e instanceof IOException&&e.getMessage()!=null&&!e.getMessage().contains("://")?
+            e.getMessage(): e instanceof LinkageError?"此设备无法加载 BT 引擎":"无法处理任务，请检查种子、链接或存储空间");
+    }
+    private void runAction(Action action){
         loop.execute(()->{
-            try{tune();action.run();}
-            catch(Throwable e){say(e instanceof IOException && e.getMessage()!=null && !e.getMessage().contains("://")?
-                e.getMessage(): e instanceof LinkageError?"此设备无法加载 BT 引擎":"无法处理任务，请检查种子、链接或存储空间");}
+            try{if(!closed){tune();action.run();}}
+            catch(Throwable e){failed(e);}
             finally{ui.post(()->starting--);}
         });
     }
@@ -110,11 +196,7 @@ public final class DownloadService extends Service {
         return String.format(Locale.US,v>=100?"%.0f %s":"%.1f %s",v,suffix[i]);
     }
     static String normalize(String input) {
-        String s=input.trim();
-        if(s.matches("(?i)[0-9a-f]{40}|[a-z2-7A-Z]{32}")) return "magnet:?xt=urn:btih:"+s;
-        if(s.matches("(?i)[0-9a-f]{64}"))return "magnet:?xt=urn:btmh:1220"+s;
-        if(s.regionMatches(true,0,"magnet:?",0,8))return "magnet:?"+s.substring(8);
-        return s;
+        return MagnetInput.normalize(input);
     }
     static byte[] read(InputStream input)throws IOException{
         if(input==null)throw new IOException("无法打开文件");
@@ -128,15 +210,18 @@ public final class DownloadService extends Service {
         }
     }
     static byte[] fetch(String location)throws IOException{
+        return fetch(location,true);
+    }
+    static byte[] fetch(String location,boolean redirects)throws IOException{
         URL url=new URL(location);
         for(int step=0;step<4;step++){
             if(!"https".equals(url.getProtocol())||url.getHost().isEmpty()||url.getUserInfo()!=null) throw new IOException("需要 HTTPS 种子链接");
             HttpURLConnection c=(HttpURLConnection)url.openConnection();
             try{
                 c.setConnectTimeout(8000);c.setReadTimeout(12000);c.setInstanceFollowRedirects(false);
-                c.setRequestProperty("User-Agent","MagnetSwell/2.0 (Android)");
+                c.setRequestProperty("User-Agent","MagnetSwell/2.1 (Android)");
                 int response=c.getResponseCode();
-                if(response>=300&&response<400&&c.getHeaderField("Location")!=null){
+                if(redirects&&response>=300&&response<400&&c.getHeaderField("Location")!=null){
                     url=new URL(url,c.getHeaderField("Location"));continue;
                 }
                 if(response!=200)throw new IOException("种子站返回 HTTP "+response);
@@ -146,7 +231,7 @@ public final class DownloadService extends Service {
         throw new IOException("种子链接跳转次数过多");
     }
     @Override public void onDestroy(){
-        closed=true;
+        closed=true;http.shutdownNow();
         loop.execute(()->engine.shutdown());loop.shutdown();super.onDestroy();
     }
 }

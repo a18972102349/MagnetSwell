@@ -1,6 +1,8 @@
-# 磁涌 2.0 Windows 客户端
+# 磁涌 2.1 Windows 客户端
 
 Windows x64 本地磁力搜索、下载和流媒体客户端。用户操作说明见「使用说明.txt」。
+
+2.1 版支持在公开磁链取得文件列表前并行查找节点，合并同一任务的磁链和种子来源，并在停滞时退避重试。手动添加的磁链默认关闭增强寻源。公共 Tracker 和 iTorrents 可看到资源哈希及网络地址，私有资源请使用原站种子。
 
 ## 从源码运行
 
@@ -19,9 +21,9 @@ Windows x64、Python 3.13、.NET Framework 4.8 和 Microsoft Edge WebView2 运�
     .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
     .\.venv\Scripts\python.exe -B tests/packaged.py
 
-build.py 在 build 目录生成图标和打包中间文件，使用 PyInstaller 生成 dist\MagnetSwell.exe。第三方许可文本随程序打包。发布时可将 EXE 重命名为「磁涌-2.0-Windows.exe」。
+build.py 在 build 目录生成图标和打包中间文件，使用 PyInstaller 生成 dist\MagnetSwell.exe。第三方许可文本随程序打包。发布时可将 EXE 重命名为「MagnetSwell-2.1.0-Windows-x64.exe」。
 
-要验证旧版迁移，可在 tests/packaged.py 命令后依次传入新版和 1.2 版 EXE 的路径。测试使用临时数据目录。tests/measure.py 用本地视频测量媒体分片读取耗时，在保留系统缓存的条件下每次清空应用缓存，执行五次全文读取及二十五次跳读，校验每个结果与原件相同。运行命令为
+要验证旧版迁移，可在 tests/packaged.py 命令后依次传入新版和 2.0 版 EXE 的路径。测试使用临时数据目录。tests/measure.py 用本地视频测量媒体分片读取耗时，在保留系统缓存的条件下每次清空应用缓存，执行五次全文读取及二十五次跳读，校验每个结果与原件相同。运行命令为
 
     .\.venv\Scripts\python.exe -B tests/measure.py
 
@@ -35,6 +37,7 @@ tests/packaged.py 启动隔离测试实例。fixture 目录含原创 20 秒静�
 - desktop/build_shell.py 仅从 NuGet SDK 中提取两个托管组件、x64 加载器和许可文本。
 - app/server.py 提供 127.0.0.1 管理页面、会话检查、媒体 Range 响应和 Windows 启动逻辑。
 - app/engine.py 负责 libtorrent 会话、文件选择、续传、停滞重试、分片预读和镜像。
+- app/rescue.py 负责磁链清理、公开镜像匹配与按任务授权的 HTTPS 文件列表查询。app/tracker_pool.py 包含可用性抽测通过的公开 Tracker。tests/test_rescue.py 和 tests/test_discovery.py 覆盖权限、哈希、来源保留、旧任务升级及回环传输。
 - app/catalog.py 提供内置目录、归档搜索、影音专题、Academic Torrents 和 Torznab。短期缓存仅驻留进程内。
 - app/sources_registry.py 汇总站点、设置与自定义接口。新增一个站点需要在对应模块提供 SOURCES、DETAILS 和 search，密钥只在服务端解密，由相应的接口使用。
 - app/sources_yuhua.py 处理该网页入口及关键词编码。

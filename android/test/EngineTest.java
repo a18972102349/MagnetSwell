@@ -3,6 +3,8 @@ package io.magnetswell.app;
 import java.io.*;
 import java.lang.reflect.Field;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.URLEncoder;
 import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -12,8 +14,12 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Locale;
 import java.util.Random;
+import java.util.HashSet;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import com.sun.net.httpserver.HttpServer;
 
+import org.libtorrent4j.AddTorrentParams;
 import org.libtorrent4j.SessionManager;
 import org.libtorrent4j.SettingsPack;
 import org.libtorrent4j.TcpEndpoint;
@@ -116,6 +122,151 @@ public final class EngineTest {
         return bitSet;
     }
 
+    static String field(String s) { return s.length() + ":" + s; }
+
+    static byte[] sources(String tracker, String webSeed, boolean privateTorrent) throws Exception {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        String trackers = tracker.isEmpty() ? "" : "8:announce" + field(tracker)
+                + "13:announce-listll" + field(tracker) + "el" + field(tracker+"2") + "ee";
+        output.write(("d" + trackers + "4:info").getBytes(StandardCharsets.US_ASCII));
+        output.write(torrent, 7, torrent.length - 9);
+        if (privateTorrent) output.write("7:privatei1e".getBytes(StandardCharsets.US_ASCII));
+        String tail = webSeed.isEmpty() ? "" : "8:url-listl" + field(webSeed) + "e";
+        output.write(("e" + tail + "e").getBytes(StandardCharsets.US_ASCII));
+        return output.toByteArray();
+    }
+
+    static void recoveryCheck() throws Exception {
+        String tracker="http://127.0.0.1:37995/announce", ws="http://127.0.0.1:37996/";
+        byte[] fixture=sources(tracker,ws,false), pt=sources(tracker,ws,true);
+        AddTorrentParams raw=TransferEngine.decodeTorrent(fixture);
+        check(raw.getTrackers().size()==2&&raw.getUrlSeeds().contains(ws),"Preserve announcement tiers and URL seeds");
+        check(TransferEngine.hash(raw.getTorrentInfo().infoHashes()).equals(id),"Wrong fixture identity");
+        TransferEngine validation=init("validation");
+        try{
+            String v2=String.join("",java.util.Collections.nCopies(32,"8f"));
+            TransferEngine.Job mixed=validation.add(magnet+"&xt=urn:btmh:1220"+v2,null,"",false,true);
+            check(mixed.v1Hash.equals(id)&&mixed.v2Hash.equals(v2),"Full hybrid identity not retained");
+            rejects(()->validation.supplyMetadata(mixed,torrent),"Missing advertised v2 identity accepted");
+            check(mixed.items.length==0&&mixed.active(),"Invalid response changed hybrid state");
+            validation.pause(mixed);
+            validation.supplyMetadata(mixed,torrent);
+            check(mixed.paused&&mixed.items.length==0,"Paused job resumed from cache");
+            validation.online=false;
+            check(MagnetInput.publisherSeed(id).isEmpty(),"Unexpected web seed for unknown hash");
+            String[] examples={"dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c","08ada5a7a6183aae1e09d831df6748d566095a10",
+                    "c9e15763f722f23e98a29decdfae341b98d53056","209c8226b299b308beaf2b9cd3fb49212dbd13ec",
+                    "43519d14444904f6015e1a0d92018068fb0a49fa","a3b4136a174e30b121a6bb6ab75b577ea7eda5f3"};
+            for(int i=0;i<examples.length;i++){
+                String uri="magnet:?xt=urn:btih:"+examples[i];
+                TransferEngine.Job example=validation.add(uri,null,"",false,true);
+                AddTorrentParams parameters=AddTorrentParams.parseMagnetUri(uri);
+                validation.prepareSources(example,parameters);
+                String seed=MagnetInput.publisherSeed(examples[i]);
+                check(seed.startsWith(i<4?"https://webtorrent.io/":"https://releases.ubuntu.com/"),"Publisher lookup");
+                check(parameters.getUrlSeeds().contains(seed)&&example.handle==null,"Publisher seed prepared offline");
+            }
+        }finally{validation.shutdown();}
+        TransferEngine engine=init("discovery");
+        try {
+            TransferEngine.Job j=engine.add(magnet,null,"unknown",true);
+            check(!j.publicMagnet && j.v1Hash.equals(id) && !engine.eligible(j),"Bare magnets must not inherit public trackers");
+            engine.supplyMetadata(j,fixture);
+            check(j.items.length==0,"Unexpected replacement without permission");
+            engine.boostPublic(j);
+            check(j.publicMagnet&&engine.eligible(j),"Public opt-in");
+            AddTorrentParams prepared=AddTorrentParams.parseMagnetUri(magnet);
+            engine.prepareSources(j,prepared);engine.prepareSources(j,prepared);
+            check(prepared.getTrackers().size()==TrackerPool.URLS.length,"Pre-metadata tracker count or deduplication");
+            check(new HashSet<>(prepared.getTrackerTiers()).size()==TrackerPool.URLS.length,"Tracker tiers");
+            check(prepared.getTrackers().stream().anyMatch(s->s.startsWith("https://")),"Missing HTTPS fallback");
+            check(j.handle.trackers().isEmpty(),"Test session must stay isolated");
+            engine.boost=false;
+            check(!engine.eligible(j),"Global tracker switch");
+            engine.boost=true;
+            j.lastMove-=31000;j.retryAt-=31000;
+            engine.tick();
+            check(j.retries==1&&!j.diagnosis.isEmpty(),"Stall recovery while waiting on metadata");
+            engine.tick();
+            check(j.retries==1 && j.retryAt-j.lastAnnounce>=59000,"Bounded backoff");
+            engine.changedNetwork();
+            check(j.retries==0&&j.active(),"Network handover recovery");
+            byte[] wrong=torrent.clone();
+            wrong[wrong.length-8]^=42;
+            rejects(()->engine.supplyMetadata(j,wrong),"Mismatched torrent accepted");
+            rejects(()->engine.supplyMetadata(j,pt),"Private torrent from a cache accepted");
+            check(j.items.length==0,"Untrusted metadata changed the existing job");
+            File blocker=new File(meta("discovery"),id+".torrent.tmp");
+            Files.createDirectory(blocker.toPath());
+            rejects(()->engine.supplyMetadata(j,fixture),"Write failure hidden");
+            check(j.items.length==0 && j.active() && j.handle!=null,"Write failure stranded a magnet");
+            Files.delete(blocker.toPath());
+            String more=magnet+"&tr="+URLEncoder.encode(tracker+"3","UTF-8")+"&x.pe=127.0.0.1:37993";
+            check(engine.add(more,null,"",false)==j&&j.trackerCount==1,"Duplicate tracker merge");
+            check(j.extraPeers.size()==1,"Duplicate peer hint merge");
+            engine.supplyMetadata(j,fixture);
+            check(j.items.length==2&&j.choose&&j.paused&&j.handle==null,"Metadata-only choice must survive");
+            check(j.webSeedCount==1&&j.trackerCount==3,"Verified metadata lost original or additional sources");
+            engine.supplyMetadata(j,torrent);
+            check(j.webSeedCount==1&&j.trackerCount==3&&j.choose,"Second cache response overwrote metadata");
+            engine.changedNetwork();
+            check(j.paused&&j.handle==null,"User pause overridden");
+        }finally{engine.shutdown();}
+        TransferEngine restarted=init("discovery");
+        try {
+            TransferEngine.Job j=restarted.queue.get(0);
+            check(j.paused&&j.choose&&j.publicMagnet&&j.extraPeers.size()==1,"Restart lost user choices");
+            check(j.webSeedCount==1&&j.trackerCount==3,"Restart lost sources");
+            String withSeed=magnet+"&ws="+URLEncoder.encode(ws+"alternative/","UTF-8");
+            check(restarted.add(withSeed,null,"",false)==j&&j.webSeedCount==2&&j.paused,"Web seed merge changed paused state");
+            check(restarted.queue.size()==1,"Duplicate created two jobs");
+            TransferEngine.Job priv=restarted.add("",pt,"",true,true);
+            check(priv.privateTorrent&&!priv.publicMagnet&&!restarted.eligible(priv),"Private seeds must not be supplemented");
+            rejects(()->restarted.boostPublic(priv),"Private opt-in allowed");
+            check(priv.trackerCount==2&&priv.webSeedCount==1,"Private seed lost its own publisher sources");
+        }finally{restarted.shutdown();}
+        System.out.println("Source retention, public opt-in, backoff, private torrents and duplicate recovery OK");
+    }
+
+    static void webCheck() throws Exception {
+        // A torrent with no peers must be able to finish using its publisher HTTP seed alone.
+        HttpServer server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        AtomicInteger reads=new AtomicInteger();
+        server.createContext("/local/",exchange->{
+            try{
+                String name=exchange.getRequestURI().getPath();
+                if(!name.equals("/local/a.mp4")&&!name.equals("/local/b.mp4")){exchange.sendResponseHeaders(404,-1);return;}
+                int offset=name.endsWith("a.mp4")?0:FIRST;
+                int length=offset==0?FIRST:PAYLOAD.length-FIRST;
+                int start=0,end=length-1;
+                String range=exchange.getRequestHeaders().getFirst("Range");
+                if(range!=null){
+                    String[] bounds=range.substring(6).split("-");
+                    start=Integer.parseInt(bounds[0]);
+                    if(bounds.length>1)end=Math.min(end,Integer.parseInt(bounds[1]));
+                    exchange.getResponseHeaders().set("Content-Range","bytes "+start+"-"+end+"/"+length);
+                }
+                exchange.getResponseHeaders().set("Accept-Ranges","bytes");
+                exchange.sendResponseHeaders(range==null?200:206,end-start+1);
+                exchange.getResponseBody().write(PAYLOAD,offset+start,end-start+1);
+                reads.incrementAndGet();
+            }finally{exchange.close();}
+        });
+        server.start();
+        TransferEngine e=init("web");
+        try{
+            String seed="http://127.0.0.1:"+server.getAddress().getPort()+"/";
+            TransferEngine.Job j=e.add(magnet,null,"",false);
+            check(e.add("",sources("",seed,false),"",true)==j,"Adding matching .torrent should recover stalled magnet");
+            check(j.active()&&j.handle!=null&&!j.choose&&j.webSeedCount==1&&j.trackerCount==0,"Active job lost web seed");
+            waitFor("Trackerless HTTP-only payload",e,j,25,()->j.complete);
+            check(reads.get()>=2,"Local HTTP seed not used");
+            check(Arrays.equals(Files.readAllBytes(j.items[1].locate(j.folder).toPath()),
+                    Arrays.copyOfRange(PAYLOAD,FIRST,PAYLOAD.length)),"HTTP web seed data");
+            rejects(()->e.add(magnet,null,"",false,true),"Completed duplicate should stay finished");
+        }finally{server.stop(0);e.shutdown();}
+    }
+
     static void localCheck() throws Exception {
         TransferEngine engine = init("prefilled");
         try {
@@ -157,6 +308,9 @@ public final class EngineTest {
             check(job.waitingNetwork && job.handle == null, "Network gate");
             engine.online = true;
             waitFor("Resumed from offline state with one verified file", engine, job, 10, () -> job.done == FIRST);
+            job.lastMove-=31000;job.retryAt-=31000;
+            engine.tick();
+            check(job.retries==1&&job.done==FIRST,"Payload stall recovery lost verified pieces");
             engine.pause(job);
             check(job.paused && !job.complete && !job.active(), "Paused partial job");
             waitFor("Partial resume data written", null, job, 8, () -> new File(meta("partial"), id + ".resume").length() > 0);
@@ -265,6 +419,8 @@ public final class EngineTest {
         makeTorrent();
         root = Files.createTempDirectory("swell-engine-").toFile();
         try {
+            if (args.length == 0 || args[0].equals("sources")) recoveryCheck();
+            if (args.length == 0 || args[0].equals("web")) webCheck();
             if (args.length == 0 || args[0].equals("local")) localCheck();
             if (args.length == 0 || args[0].equals("partial")) pausedCheck();
             if (args.length == 0 || args[0].equals("peer")) peerCheck(true, true);

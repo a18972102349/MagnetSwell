@@ -4,8 +4,20 @@
 
 | 平台 | 安装包 | 说明与源码 |
 | --- | --- | --- |
-| Android 9 及以上 | **[下载安卓 APK](https://github.com/a18972102349/MagnetSwell/releases/download/android-v2.0.0/MagnetSwell-2.0.0-Android.apk)** | [手机使用说明与源码](android/) · [发行记录与校验值](https://github.com/a18972102349/MagnetSwell/releases/tag/android-v2.0.0) |
-| Windows 10 / 11 x64 | **[下载 Windows EXE](https://github.com/a18972102349/MagnetSwell/releases/download/v2.0.0/MagnetSwell-2.0-Windows-x64.exe)** | [使用说明](使用说明.txt) · [构建与测试](BUILD.md) · [观看宣传片](https://github.com/a18972102349/MagnetSwell/releases/download/v2.0.0/MagnetSwell-2.0.mp4) |
+| Android 9 及以上 | **[下载安卓 APK](https://github.com/a18972102349/MagnetSwell/releases/download/v2.1.0/MagnetSwell-2.1.0-Android.apk)** | [手机使用说明与源码](android/) · [发行记录与校验值](https://github.com/a18972102349/MagnetSwell/releases/tag/v2.1.0) |
+| Windows 10 / 11 x64 | **[下载 Windows EXE](https://github.com/a18972102349/MagnetSwell/releases/download/v2.1.0/MagnetSwell-2.1.0-Windows-x64.exe)** | [使用说明](使用说明.txt) · [构建与测试](BUILD.md) · [观看 2.0 宣传片](https://github.com/a18972102349/MagnetSwell/releases/download/v2.0.0/MagnetSwell-2.0.mp4) |
+
+## 2.1.0 下载更新
+
+- **旧任务卡在获取文件列表**时，先点「继续」。如果确定是公开磁链，可点「增强寻源」提前联系公共 Tracker，并通过 HTTPS 尝试获取和核对文件列表。
+- **找到同一资源的其他来源**时，可添加相同哈希的磁链或原站种子，补充已有任务的节点和网页镜像。Android 版也修复了读取种子时丢失来源的问题。
+- **下载没有进度**时，约 30 秒后开始自动重新寻找节点，重试间隔逐步延长。没有完整来源时仍可能无法完成下载。
+
+手动粘贴磁链时，增强寻源默认关闭。内置公开索引的磁链默认勾选，可在添加前取消。公共 Tracker 和 iTorrents 可见资源哈希和 IP 地址。私有资源请使用原站提供的种子文件。
+
+从 2.0 升级时，Windows 请先保存并退出旧版，Android 请直接覆盖安装，避免卸载清除未导出的文件。
+
+[升级与下载排查](升级与下载说明.txt) · [双端源码包（含安卓依赖）](https://github.com/a18972102349/MagnetSwell/releases/download/v2.1.0/MagnetSwell-2.1.0-Source.zip) · [SHA-256 校验值](https://github.com/a18972102349/MagnetSwell/releases/download/v2.1.0/SHA256SUMS.txt)
 
 ## Android 手机版
 
@@ -27,7 +39,7 @@
 ### 快速开始
 
 1. 使用 Windows 10 或 11 x64，需有 .NET Framework 4.8 和 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)。若旧版仍在运行，先在旧版中点「退出程序 → 保存并退出」。
-2. 从 [v2.0.0 发行页](https://github.com/a18972102349/MagnetSwell/releases/tag/v2.0.0) 下载并打开 `MagnetSwell-2.0-Windows-x64.exe`。客户端未做数字签名，无需安装 Python。
+2. 从 [v2.1.0 发行页](https://github.com/a18972102349/MagnetSwell/releases/tag/v2.1.0) 下载并打开 `MagnetSwell-2.1.0-Windows-x64.exe`。客户端未做数字签名，无需安装 Python。
 3. 按 **Ctrl + K** 搜索 `Ubuntu`，或点「新建任务」粘贴磁力链接、BT 哈希或种子网址。也可直接拖入 `.torrent` 文件。
 4. 点「下载」并确认任务。获取种子信息后，可在「下载管理 → 详情」中选择文件。最小化可继续下载，关闭窗口会保存进度并退出。
 

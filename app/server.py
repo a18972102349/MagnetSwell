@@ -24,6 +24,8 @@ from urllib.request import Request, urlopen
 import catalog
 import sources_registry as sites
 import cloud
+import rescue
+from engine import merge_sources
 from engine import Engine, parse_source, validate_http, save_json, magnet_for, hashes, lt, MEDIA
 
 HERE=Path(__file__).resolve().parent
@@ -52,11 +54,14 @@ def protect(value,decode=False):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
 
 def get_params(uri):
+    uri=rescue.normalize(uri)
     if uri.lower().startswith(('http://','https://')):
-        req=Request(validate_http(uri),headers={'User-Agent':'MagnetSwell/2.0'})
+        req=Request(validate_http(uri),headers={'User-Agent':'MagnetSwell/2.1'})
         try:
             with urlopen(req,timeout=15) as r:
-                return parse_source(data=r.read(16*1024*1024+1))
+                p=parse_source(data=r.read(16*1024*1024+1))
+                rescue.official_mirror(uri,p)
+                return p
         except HTTPError as exc:
             raise ValueError('获取种子失败，服务器返回 HTTP '+str(exc.code)) from None
         except OSError:
@@ -66,6 +71,7 @@ def get_params(uri):
 def download_params(uri, fallback):
     # Fetch publisher metadata for recognized hashes only. Never visit arbitrary
     # links embedded in an untrusted magnet to resolve missing metadata.
+    fallback=rescue.normalize(fallback)
     try:
         p=get_params(uri)
     except ValueError:
@@ -73,27 +79,27 @@ def download_params(uri, fallback):
             raise
         p=parse_source(fallback)
     if p.ti and fallback.lower().startswith('magnet:?'):
-        expected=set(hashes(parse_source(fallback).info_hashes))
+        alternate=parse_source(fallback)
+        expected=set(hashes(alternate.info_hashes))
         if not expected.issubset(hashes(p.ti.info_hashes())):
             raise ValueError('种子与磁链的资源哈希不一致，已停止添加。请改用其他来源。')
+        merge_sources(p,alternate)
     hs=p.ti.info_hashes() if p.ti else p.info_hashes
-    if not hs.has_v1():
+    if not hs.has_v1() or (p.ti and p.ti.priv()):
         return p
     digest=str(hs.v1)
-    match=next((r for r in catalog.search('')['items'] if r['magnet'].startswith('magnet:?xt=urn:btih:'+digest)),None)
+    match=rescue.publisher(digest)
     if not match:
         return p
     if not p.ti and not fallback:
         try:
             published=get_params(match['uri'])
-            if published.ti and str(published.ti.info_hashes().v1)==digest:
-                published.peers=p.peers
-                published.url_seeds=list(dict.fromkeys([*published.url_seeds,*p.url_seeds]))
+            if published.ti and not published.ti.priv() and set(hashes(hs)).issubset(hashes(published.ti.info_hashes())):
+                merge_sources(published,p)
                 p=published
         except ValueError:
             pass
-    mirrors=parse_source(match['magnet']).url_seeds
-    p.url_seeds=list(dict.fromkeys([*p.url_seeds,*mirrors]))
+    merge_sources(p,parse_source(match['magnet']))
     return p
 
 def range_spec(header,length):
@@ -145,6 +151,7 @@ class App:
         self.disk_at=0
         self.disk=(0,0)
         self.engine=Engine(self.root,self.cfg,isolated)
+        self.lookup=rescue.MetadataLookup(self.engine)
 
     def public(self):
         cfg={**self.cfg,'token':bool(self.cfg['token']),'key':bool(self.cfg['key'])}
@@ -233,7 +240,7 @@ class App:
                         raise ValueError('文件选择无效，请重新选择')
                     priorities[i]=4
                 p.file_priorities=priorities
-            answer=self.engine.add(p)
+            answer=self.engine.add(p,public_magnet=d.get('publicMagnet') is True)
             self.drafts.pop(key,None)
             return answer
 
@@ -266,6 +273,7 @@ class App:
             return dict(url=search_url(str(d.get('query',''))))
         if action=='state':
             result=self.engine.summary()
+            self.lookup.annotate(result['tasks'])
             if time.monotonic()>=self.disk_at:
                 path=Path(self.cfg['folder'])
                 try:
@@ -325,7 +333,7 @@ class App:
         if action=='position':
             return self.save_position(d)
         if action=='add':
-            return self.engine.add(download_params(uri,d.get('fallback','')))
+            return self.engine.add(download_params(uri,d.get('fallback','')),public_magnet=d.get('publicMagnet') is True)
         if action=='upload':
             return self.engine.add(parse_source(data=d))
         if action=='magnet':
@@ -333,7 +341,11 @@ class App:
         if action=='files':
             return self.engine.details(d['id'])
         if action=='act':
+            if d['op']=='boost' and not self.cfg.get('extra'):
+                raise ValueError('请先在设置中启用补充公共 Tracker')
             message=self.engine.act(d['id'],d['op'],d.get('link',''))
+            if d['op'] in ('refresh','boost'):
+                self.lookup.refresh(d['id'])
             if d['op']=='remove':
                 with self.lock:
                     old=len(self.positions)

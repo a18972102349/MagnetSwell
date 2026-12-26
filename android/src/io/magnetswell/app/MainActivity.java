@@ -331,13 +331,13 @@ public final class MainActivity extends Ui {
     }
     void settings(){
         LinearLayout p=col();AlertDialog dlg=sheet("设置",p);
-        add(p,txt("磁涌  MagnetSwell   2.0.0",17,INK,true),0);
+        add(p,txt("磁涌  MagnetSwell   2.1.0",17,INK,true),0);
         add(p,small("Android 版   /   本机下载与播放"),4);
         for(String key:new String[]{"unmetered","boost"}){
             Switch s=add(p,new Switch(this),18);colorSwitch(s);boolean extra=key.equals("boost");
             s.setText(extra?"补充公共 Tracker":"仅在非计费网络下载");s.setTextColor(INK);
             s.setChecked(prefs.getBoolean(key,extra));s.setOnCheckedChangeListener((v,on)->prefs.edit().putBoolean(key,on).apply());
-            add(p,small(extra?"公开种子获取元数据后添加公共 Tracker，帮助寻找节点。关闭后不再添加，已加入的地址仍可用。":"开启后，移动数据等计费网络会暂停 BT 传输。搜索和直链播放仍可使用流量。"),6);
+            add(p,small(extra?"公开种子可补充公共 Tracker。对勾选增强寻源的磁链，还会提前寻找节点，并尝试从发布站或 iTorrents 获取文件列表。关闭后不再发起新查询，已添加的地址仍可用。":"开启后，移动数据等计费网络会暂停 BT 传输。搜索和直链播放仍可使用流量。"),6);
         }
         add(p,txt("存储与隐私",15,INK,true),22);
         add(p,small("文件保存在应用专属目录。点已完成文件可另存到手机，卸载前请先导出。BT 下载期间会向其他节点上传已获得的分片，并暴露网络地址。任务完成后自动停止做种。"),6);
@@ -354,16 +354,36 @@ public final class MainActivity extends Ui {
     boolean available(){
         if(service==null||!service.ready){toast(service!=null&&!service.issue.isEmpty()?service.issue:"正在加载，请稍后重试");return false;}return true;
     }
+    static final String PUBLIC_HINT="仅用于公开磁链。公共 Tracker 和 iTorrents 可能收到资源哈希和你的 IP 地址。私有资源请勿开启。";
     void task(String link,String name){
         LinearLayout p=col();AlertDialog a=sheet("新建下载",p);
         if(!name.isEmpty())add(p,limit(txt(name,15,INK,true),3),2);
         EditText address=add(p,edit("粘贴磁链、BT 哈希或 HTTPS 种子地址",false),9);address.setText(link);
         TextView pick=wrap(p,txt("从手机导入 .torrent 文件",14,TEAL,true));pad(pick,0,13);action(pick,()->{a.dismiss();pick(false);});
+        CheckBox extra=add(p,new CheckBox(this),7);
+        extra.setText("增强寻源 · 公开磁链");extra.setTextColor(INK);
+        boolean enabled=prefs.getBoolean("boost",true);
+        extra.setEnabled(enabled);
+        extra.setChecked(enabled&&!name.isEmpty()&&link.startsWith("magnet:?"));
+        TextView hint=add(p,small(enabled?PUBLIC_HINT:"如需增强寻源，请先在设置中开启「补充公共 Tracker」。"),2);
+        address.addTextChangedListener(new TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int st,int count,int after){}
+            public void onTextChanged(CharSequence s,int st,int before,int count){}
+            public void afterTextChanged(Editable s){
+                extra.setChecked(false);
+                int visibility=s.toString().trim().startsWith("https://")?View.GONE:View.VISIBLE;
+                extra.setVisibility(visibility);hint.setVisibility(visibility);
+            }
+        });
+        if(link.startsWith("https://")){extra.setVisibility(View.GONE);hint.setVisibility(View.GONE);}
         add(p,small("仅下载有权访问的内容。BT 会使用流量并共享已下载的分片，手机卸载应用时会清除未导出的文件。"),6);
-        add(p,button("开始下载",WHITE,INK,()->begin(a,address.getText().toString(),name,null,false)),17);
-        add(p,button("先获取列表，再选文件",TEAL,SOFT,()->begin(a,address.getText().toString(),name,null,true)),9);
+        add(p,button("开始下载",WHITE,INK,()->begin(a,address.getText().toString(),link.contentEquals(address.getText())?name:"",null,false,extra.isChecked())),17);
+        add(p,button("先获取列表，再选文件",TEAL,SOFT,()->begin(a,address.getText().toString(),link.contentEquals(address.getText())?name:"",null,true,extra.isChecked())),9);
     }
     void begin(AlertDialog dlg,String input,String name,Uri fromFile,boolean choose){
+        begin(dlg,input,name,fromFile,choose,false);
+    }
+    void begin(AlertDialog dlg,String input,String name,Uri fromFile,boolean choose,boolean extra){
         if(!available())return;
         String s=DownloadService.normalize(input);
         if(fromFile==null && (s.length()>64000 || !s.startsWith("magnet:?")&&!s.startsWith("https://"))){toast("请输入有效磁力链接、BT 哈希或 HTTPS 种子地址");return;}
@@ -373,11 +393,15 @@ public final class MainActivity extends Ui {
         dlg.dismiss();filter=0;screen(2);
         notifyPermission();
         DownloadService srv=service;
-        srv.submit(true,()->{
+        srv.prepare(()->{
             byte[] raw=fromFile!=null?DownloadService.read(srv.getContentResolver().openInputStream(fromFile)):
                 s.startsWith("https://")?DownloadService.fetch(s):null;
-            Job j=srv.engine.add(s,raw,name,choose);
-            ui.post(()->{if(!isDestroyed()&&page==2){refreshTransfers(true);if(choose&&j.items.length>0)selection(j);}});
+            return ()->{
+                int before=srv.engine.queue.size();
+                Job j=srv.engine.add(s,raw,name,choose,extra);
+                if(srv.engine.queue.size()==before)srv.say("已为原任务补充来源"+(j.paused?"，请点继续":""));
+                ui.post(()->{if(!isDestroyed()&&page==2){refreshTransfers(true);if(j.choose&&j.items.length>0)selection(j);}});
+            };
         });
     }
     void notifyPermission(){
@@ -407,6 +431,7 @@ public final class MainActivity extends Ui {
             if(j.active()){count++;speed+=j.rate;}
             if((filter==1&&j.complete)||(filter==2&&!j.complete))continue;
             list.add(j);tag.append(j.id).append(j.phase).append(j.status()).append(j.rate).append(j.peers).append(j.done).append(j.items.length).append(j.total).append(j.seeds);
+            tag.append(j.trackerCount).append('/').append(j.webSeedCount).append(j.retries).append(j.diagnosis).append(j.publicMagnet).append(service.metadataStatus(j));
         }
         tag.append("/").append(service.starting);
         activityLabel.setText(bytes(speed)+"/s   ·   "+count+" 个任务传输中   ·   DHT "+eng.nodes+" 节点");
@@ -429,7 +454,12 @@ public final class MainActivity extends Ui {
             pb.setMax(1000);pb.setProgress(j.total>0?(int)Math.min(1000,1000d*j.done/j.total):0);
             if(j.active()&&j.total==0)pb.setIndeterminate(true);
             add(card,small(bytes(j.done)+" / "+(j.total==0?"未知大小":bytes(j.total))+"    "+(j.active()?bytes(j.rate)+"/s":"")),8);
-            if(j.active())add(card,small(j.peers+" 个节点   ·   "+j.seeds+" 个种子"),5);
+            if(j.active()){
+                add(card,small(j.peers+" 节点  ·  "+j.seeds+" 做种  ·  "+j.trackerCount+" Tracker  ·  "+j.webSeedCount+" 网页源"),5);
+                String status=service.metadataStatus(j);
+                if(!status.isEmpty())add(card,small(status),5);
+                if(!j.diagnosis.isEmpty())add(card,small(j.diagnosis+(j.retries>0?" · 已重试 "+j.retries+" 次":"")),5);
+            }
             LinearLayout actions=add(card,row(),12);
             if(!j.complete&&!(j.choose&&j.items.length>0)){
                 boolean pause=!j.paused&&j.error.isEmpty();
@@ -439,17 +469,34 @@ public final class MainActivity extends Ui {
                 gap(actions,9);
             }
             if(j.items.length>0)flex(actions,button(j.choose?"选择文件":j.complete?"查看 / 导出文件":"文件与播放",TEAL,SOFT,()->{if(j.choose)selection(j);else fileList(j);}));
+            else if(!j.publicMagnet&&!j.privateTorrent)flex(actions,button("增强寻源",INK,MINT,()->enhance(j)));
             else flex(actions,button("重新寻源",TEAL,SOFT,()->reannounce(j)));
             action(row,()->jobMenu(j));
         }
     }
+    void enhance(Job j){
+        if(!available())return;
+        if(!prefs.getBoolean("boost",true)){toast("请先在设置中开启「补充公共 Tracker」");return;}
+        new AlertDialog.Builder(this).setTitle("确认这是公开磁链？").setMessage(PUBLIC_HINT)
+            .setNegativeButton("取消",null).setPositiveButton("增强寻源",(d,i)->{
+                if(!available())return;
+                DownloadService srv=service;
+                srv.submit(false,()->{
+                    srv.refresh(j,true);
+                    srv.say(j.paused?"增强寻源已开启，点继续开始下载":"已开启增强寻源");
+                });
+            }).show();
+    }
     void reannounce(Job j){
         if(!j.active()){toast("请先继续下载并检查网络");return;}
-        if(available()){TransferEngine e=service.engine;service.submit(false,()->e.announce(j));toast("已请求重新寻找节点");}
+        if(available()){DownloadService srv=service;srv.submit(false,()->srv.refresh(j,false));toast("已请求重新寻找节点");}
     }
     void jobMenu(Job j){
         LinearLayout p=col();AlertDialog a=sheet("任务详情",p);
         add(p,txt(j.title,16,INK,true),5);add(p,small(j.status()+"   ·   "+bytes(j.done)+" / "+bytes(j.total)),7);
+        add(p,small(j.trackerCount+" 个 Tracker   ·   "+j.webSeedCount+" 个网页源   ·   重试 "+j.retries+" 次"),6);
+        if(!j.complete&&j.items.length==0&&!j.publicMagnet&&!j.privateTorrent)
+            add(p,button("增强寻源",INK,MINT,()->{a.dismiss();enhance(j);}),12);
         if(j.items.length>0)add(p,button("选择下载文件",TEAL,SOFT,()->{a.dismiss();selection(j);}),17);
         if(!j.complete)add(p,button("重新寻找节点",TEAL,SOFT,()->{a.dismiss();reannounce(j);}),8);
         if(!j.uri.isEmpty())add(p,button("复制原始磁链",TEAL,SOFT,()->copy(j.uri)),8);

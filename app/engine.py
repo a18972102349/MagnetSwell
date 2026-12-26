@@ -4,22 +4,22 @@ import math
 from collections import OrderedDict
 import os
 import re
+import secrets
 import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import libtorrent as lt
+from tracker_pool import URLS as EXTRA
 
 MEDIA = {'.mp4':'video/mp4','.m4v':'video/mp4','.mov':'video/quicktime',
          '.webm':'video/webm','.mkv':'video/x-matroska','.ogv':'video/ogg',
          '.ogg':'audio/ogg','.wav':'audio/wav','.mp3':'audio/mpeg',
          '.flac':'audio/flac','.m4a':'audio/mp4','.aac':'audio/aac','.opus':'audio/ogg'}
-EXTRA = ['udp://tracker.opentrackr.org:1337/announce',
-         'udp://open.stealth.si:80/announce', 'udp://tracker.torrent.eu.org:451/announce',
-         'udp://exodus.desync.com:6969/announce','udp://tracker.dler.org:6969/announce',
-         'https://tracker.tamersunion.org:443/announce']
-RETRY_DELAYS=(300,600,1200,1800)
+RETRY_DELAYS=(30,90,180,300,600,1200,1800)
+DHT_STATE=lt.save_state_flags_t.save_dht_state
+DHT_TTL=3*86400
 
 def file_plan(info,priorities):
     """Keep the on-disk file order, including zero slots for invisible padding."""
@@ -63,6 +63,69 @@ def save_json(path, obj):
 def hashes(h):
     return [str(v) for ok,v in ((h.has_v1(),h.v1),(h.has_v2(),h.v2)) if ok]
 
+def _compatible(a,b):
+    # Never substitute another v2 swarm just because a hybrid magnet shares v1.
+    shared=False
+    for left,right in ((a.v1,b.v1),(a.v2,b.v2)):
+        if not left.is_all_zeros() and not right.is_all_zeros():
+            if left!=right:
+                return False
+            shared=True
+    return shared
+
+def merge_sources(dst,src):
+    """Union two already matched inputs. Do not copy selection or progress."""
+    if (dst.ti and dst.ti.priv()) or (src.ti and src.ti.priv()):
+        return
+    dst.peers=list(dict.fromkeys([*dst.peers,*src.peers]))[:256]
+    dst.url_seeds=list(dict.fromkeys([*dst.url_seeds,*src.url_seeds]))[:max(32,len(dst.url_seeds))]
+    trackers=list(dst.trackers)
+    tiers=list(dst.tracker_tiers)
+    tiers.extend([0]*(len(trackers)-len(tiers)))
+    src_tiers=src.tracker_tiers
+    for idx,url in enumerate(src.trackers):
+        if len(trackers)>=128:
+            break
+        if url not in trackers:
+            trackers.append(url)
+            tiers.append(src_tiers[idx] if idx<len(src_tiers) else 0)
+    dst.trackers=trackers
+    dst.tracker_tiers=tiers
+
+def dht_contacts(data):
+    """Only compact routing contacts. Discard node IDs and all other session data."""
+    state=lt.bdecode(data)
+    if not isinstance(state,dict) or not isinstance(state.get(b'dht state'),dict):
+        return b''
+    saved={}
+    for key,size in ((b'nodes',6),(b'nodes6',18)):
+        nodes=state[b'dht state'].get(key)
+        if isinstance(nodes,list):
+            contacts=[n for n in nodes if isinstance(n,bytes) and len(n)==size and n[-2:]!=b'\0\0']
+            if contacts:
+                saved[key]=contacts[:512]
+    return lt.bencode({b'dht state':saved}) if saved else b''
+
+def tracker_health(trackers):
+    """Count each URL once. One successful interface/hash is enough."""
+    ok=failed=0
+    for tracker in trackers:
+        # The legacy fields on announce_entry may only describe the first
+        # listener and the v1 hash. Check IPv4, IPv6, v1 and v2 independently.
+        success=error=pending=False
+        for endpoint in tracker.get('endpoints') or [tracker]:
+            for route in endpoint.get('info_hashes') or [endpoint]:
+                pending |= bool(route.get('updating'))
+                if route.get('fails') or (route.get('last_error') or {}).get('value'):
+                    error=True
+                elif route.get('start_sent') or route.get('complete_sent'):
+                    success=True
+        if success or (tracker.get('verified') and not error):
+            ok+=1
+        elif error and not pending:
+            failed+=1
+    return ok,failed
+
 def parse_source(uri='', data=None):
     try:
         if data is not None:
@@ -75,6 +138,8 @@ def parse_source(uri='', data=None):
         uri=uri.strip()
         if re.fullmatch('[a-fA-F0-9]{40}|[a-zA-Z2-7]{32}',uri):
             uri='magnet:?xt=urn:btih:'+uri
+        elif re.fullmatch('[a-fA-F0-9]{64}',uri):
+            uri='magnet:?xt=urn:btmh:1220'+uri
         if len(uri)>64000 or not uri.lower().startswith('magnet:?'):
             raise ValueError('请输入磁力链接、BT 哈希或 .torrent 地址')
         p=lt.parse_magnet_uri('magnet:'+uri[7:])
@@ -124,17 +189,27 @@ class Engine:
         self.last_scan={}
         self.last_refresh={}
         self.nodes=0
+        self.port=0
+        self.network_changed=False
+        self.last_rebind=0
+        self.last_dht_save=0
         if self.file.exists():
             self.jobs=json.loads(self.file.read_text(encoding='utf-8'))
             for k,j in self.jobs.items():
                 try:
                     try:
                         p=lt.read_resume_data((self.state/(k+'.fast')).read_bytes())
-                        # Keep direct peers advertised in the original magnet even
-                        # if a paused session's fast-resume snapshot omits them.
+                        if k not in hashes(p.info_hashes):
+                            raise RuntimeError('续传记录与任务不匹配')
+                        # A fast checkpoint can miss peers, web seeds, or the
+                        # .torrent added just before the previous exit.
                         try:
                             initial=lt.read_resume_data((self.state/(k+'.start')).read_bytes())
-                            p.peers=list(dict.fromkeys([*p.peers,*initial.peers]))
+                            if _compatible(p.info_hashes,initial.info_hashes):
+                                if not p.ti and initial.ti:
+                                    p=initial
+                                else:
+                                    merge_sources(p,initial)
                         except (OSError,RuntimeError):
                             pass
                     except (OSError, RuntimeError):
@@ -149,30 +224,89 @@ class Engine:
         return {'download_rate_limit':self.cfg['down']*1024,'upload_rate_limit':self.cfg['up']*1024,
                 'connections_limit':self.cfg['connections']}
 
+    def _network_params(self,settings):
+        params=lt.session_params(settings)
+        if self.isolated:
+            return params
+        network=self.state/'contacts.dat'
+        try:
+            stat=network.stat()
+            if stat.st_size<256*1024 and 0<=time.time()-stat.st_mtime<DHT_TTL:
+                compact=dht_contacts(network.read_bytes())
+                if compact:
+                    params.dht_state=lt.read_session_params(compact,DHT_STATE).dht_state
+        except (OSError,RuntimeError,ValueError,TypeError):
+            # A bad optional cache must not prevent queue restoration.
+            pass
+        return params
+
+    def _save_contacts(self,now):
+        if self.isolated or not self.session:
+            return
+        self.last_dht_save=now
+        try:
+            state=self.session.session_state(DHT_STATE)
+            compact=dht_contacts(lt.write_session_params_buf(state,DHT_STATE))
+            if compact:
+                atomic(self.state/'contacts.dat',compact)
+        except (OSError,RuntimeError,ValueError,TypeError):
+            pass
+
+    def _listen_port(self):
+        if self.isolated:
+            return 0
+        try:
+            port=int((self.state/'listen.port').read_text(encoding='ascii'))
+            if 1024<=port<=65535:
+                return port
+        except (OSError,ValueError):
+            pass
+        return 49152+secrets.randbelow(15900)
+
     def _init(self):
         if self.session is not None:
             return
         c=lt.alert.category_t
-        settings=dict(self._settings(),listen_interfaces='0.0.0.0:0,[::]:0',
+        port=self._listen_port()
+        settings=dict(self._settings(),listen_interfaces=f'0.0.0.0:{port},[::]:{port}',
             enable_upnp=False,enable_natpmp=False,enable_lsd=False,enable_dht=True,
-            dht_bootstrap_nodes='dht.libtorrent.org:25401,router.bittorrent.com:6881,router.utorrent.com:6881',
+            dht_bootstrap_nodes=('dht.libtorrent.org:25401,router.bittorrent.com:6881,'
+                                 'router.utorrent.com:6881,dht.transmissionbt.com:6881'),
             ssrf_mitigation=True,announce_to_all_tiers=True,announce_to_all_trackers=True,
-            max_web_seed_connections=6,connection_speed=35,
+            prefer_udp_trackers=False,enable_ip_notifier=True,listen_system_port_fallback=True,
+            dht_search_branching=7,resolver_cache_timeout=180,web_seed_name_lookup_retry=120,
+            max_web_seed_connections=6,connection_speed=45,
             alert_mask=int(c.status_notification|c.error_notification|c.storage_notification))
         if self.isolated:
             settings.update(listen_interfaces='127.0.0.1:0',outgoing_interfaces='127.0.0.1',
                             enable_dht=False,dht_bootstrap_nodes='')
-        self.session=lt.session(settings)
+        self.session=lt.session(self._network_params(settings))
+        self.last_rebind=time.monotonic()
 
     def apply(self,cfg):
         with self.lock:
             self.cfg=cfg
             if self.session:
                 self.session.apply_settings(self._settings())
+                if self.cfg.get('extra'):
+                    for k,h in self.handles.items():
+                        j=self.jobs[k]
+                        if not (j['paused'] or j['done']) and (k in self.ready or j.get('publicMagnet')):
+                            self._trackers(k,h)
 
     def _start(self,k,j,p):
+        if k not in hashes(p.ti.info_hashes() if p.ti else p.info_hashes):
+            raise ValueError('种子与任务不匹配')
         self._init()
         p.save_path=j['path']
+        j.setdefault('publicMagnet',False)
+        if p.ti and p.ti.priv():
+            self.private.add(k)
+            j['publicMagnet']=False
+            helpers=set(j.pop('helpers',[]))
+            if helpers:
+                p.trackers=[url for url in p.trackers if url not in helpers]
+                p.tracker_tiers=list(range(len(p.trackers)))
         # A file choice can change just before a restart, before libtorrent
         # has finished moving skipped data into its part file. Keep the
         # user's latest choice in the queue, independently of the checkpoint.
@@ -186,9 +320,80 @@ class Engine:
             p.flags |= lt.torrent_flags.paused
         h=self.session.add_torrent(p)
         self.handles[k]=h
+        if (self.cfg.get('extra') and not (j.get('paused') or j.get('done'))
+                and (p.ti or j.get('publicMagnet'))):
+            self._trackers(k,h,j)
         return h
 
-    def add(self,p):
+    def _supplement(self,k,h,p,public_magnet):
+        """Supply missing metadata or additional sources without replacing the job."""
+        j=self.jobs[k]
+        old=h.torrent_file()
+        if (old and old.priv()) or k in self.private:
+            return
+        active=not (j['paused'] or j['done'])
+        private=bool(p.ti and p.ti.priv())
+        if not old and public_magnet and not private:
+            j['publicMagnet']=True
+        if not old and p.ti:
+            if not set(hashes(h.info_hashes())).issubset(hashes(p.ti.info_hashes())):
+                raise ValueError('新增种子的哈希与任务不匹配')
+            if private:
+                # A newly supplied private torrent owns its tracker list. Drop
+                # any extra sources *before* asking the handle to load its info.
+                self.private.add(k)
+                j['publicMagnet']=False
+                j.pop('helpers',None)
+                h.replace_trackers([{'url':url,'tier':min(i,240)} for i,url in enumerate(p.trackers)])
+                for url in h.url_seeds():
+                    h.remove_url_seed(url)
+            h.set_metadata(bytes(p.ti.info_section()))
+            if p.file_priorities and not j.get('priorities'):
+                choice=file_plan(p.ti,p.file_priorities)
+                h.prioritize_files(choice['priorities'])
+                j.update(choice)
+                self.adjusting.add(k)
+        incoming=bool(p.trackers or p.url_seeds or p.peers or (p.ti and not old))
+        if incoming:
+            for url in p.url_seeds[:32]:
+                if url not in h.url_seeds():
+                    h.add_url_seed(url)
+            if not private:
+                known={t['url'] for t in h.trackers()}
+                for url in p.trackers[:128]:
+                    if url not in known and len(known)<128:
+                        h.add_tracker({'url':url,'tier':len(known)+1})
+                        known.add(url)
+                if active:
+                    for peer in p.peers[:25]:
+                        h.connect_peer(peer)
+            # Update the initial checkpoint as well. In particular a metadata
+            # lookup can succeed before libtorrent has a saveable checkpoint.
+            path=self.state/(k+'.start')
+            try:
+                first=lt.read_resume_data(path.read_bytes())
+                if not _compatible(first.info_hashes,h.info_hashes()):
+                    first=None
+            except (OSError,RuntimeError):
+                first=None
+            if p.ti and (private or not first or not first.ti):
+                if first and not private:
+                    merge_sources(p,first)
+                first=p
+            elif first:
+                merge_sources(first,p)
+            if first:
+                first.save_path=j['path']
+                atomic(path,lt.write_resume_data_buf(first))
+            self._request_save(k,h)
+        if self.cfg.get('extra') and active and not private and (old or p.ti or j.get('publicMagnet')):
+            self._trackers(k,h)
+        if active and not private and (incoming or public_magnet):
+            self._announce(k,h,time.monotonic())
+        if incoming or public_magnet:
+            save_json(self.file,self.jobs)
+
+    def add(self,p,public_magnet=False):
         hs=hashes(p.ti.info_hashes() if p.ti else p.info_hashes)
         if not hs:
             raise ValueError('种子没有可用的哈希')
@@ -196,24 +401,14 @@ class Engine:
         with self.lock:
             for key,h in self.handles.items():
                 if set(hs).intersection(hashes(h.info_hashes())):
-                    if p.ti and not h.status().has_metadata:
-                        h.set_metadata(bytes(p.ti.info_section()))
-                    old=h.torrent_file()
-                    if not (old and old.priv()) and not (p.ti and p.ti.priv()):
-                        for s in p.url_seeds:
-                            h.add_url_seed(s)
-                        known={t['url'] for t in h.trackers()}
-                        for t in p.trackers:
-                            if t not in known:
-                                h.add_tracker({'url':t,'tier':1})
-                        for peer in list(p.peers)[:25]:
-                            h.connect_peer(peer)
-                        self._request_save(key,h)
+                    if not _compatible(h.info_hashes(),p.ti.info_hashes() if p.ti else p.info_hashes):
+                        raise ValueError('相同任务的哈希存在冲突')
+                    self._supplement(key,h,p,public_magnet)
                     return {'id':key,'duplicate':True}
             base=Path(self.cfg['folder'])/('CY-'+k[:12])
             base.mkdir(exist_ok=True,parents=True)
             j={'name':p.ti.name() if p.ti else (p.name or k),'path':str(base),'paused':False,
-               'added':int(time.time()),'done':False}
+               'added':int(time.time()),'done':False,'publicMagnet':bool(public_magnet and not p.ti)}
             if p.ti and p.file_priorities:
                 j.update(file_plan(p.ti,p.file_priorities))
             p.save_path=str(base)
@@ -238,6 +433,16 @@ class Engine:
         if not self.session:
             return
         for a in self.session.pop_alerts():
+            if isinstance(a,lt.session_stats_alert):
+                nodes=a.values.get('dht.dht_nodes',0)
+                if nodes and not self.nodes:
+                    self.network_changed=True
+                self.nodes=nodes
+            if not self.isolated and isinstance(a,lt.listen_succeeded_alert):
+                # libtorrent's interface watcher opens sockets for new adapters.
+                # Ignore the cluster of startup events and debounce later ones.
+                if time.monotonic()-self.last_rebind>10:
+                    self.network_changed=True
             if flushing is not None and isinstance(a,lt.cache_flushed_alert):
                 flushing.discard(a.handle)
             if isinstance(a,lt.read_piece_alert):
@@ -263,13 +468,35 @@ class Engine:
                         self.save_again.discard(k)
                         self._request_save(k,self.handles[k])
 
-    def _trackers(self,h):
-        urls={t['url'] for t in h.trackers()}
-        if len(urls)>80 or self.isolated:
-            return
+    def _trackers(self,k,h,j=None):
+        if self.isolated or k in self.private:
+            return 0
+        j=j if j is not None else self.jobs[k]
+        info=h.torrent_file()
+        if (info and info.priv()) or (not info and not j.get('publicMagnet')):
+            return 0
+        entries=h.trackers()
+        urls={t['url'] for t in entries}
+        tier=max((t['tier'] for t in entries),default=-1)+1
+        count=0
         for i,v in enumerate(EXTRA):
             if v not in urls:
-                h.add_tracker({'url':v,'tier':min(240,len(urls)+i+1)})
+                h.add_tracker({'url':v,'tier':min(240,tier+i)})
+                if v not in j.setdefault('helpers',[]):
+                    j['helpers'].append(v)
+                count+=1
+        return count
+
+    def _announce(self,k,h,now):
+        if (self.isolated or k in self.private or now-self.last_refresh.get(k,-1000)<RETRY_DELAYS[0]):
+            return False
+        if not (h.flags() & lt.torrent_flags.disable_dht):
+            h.force_dht_announce()
+        # Deliberately do not use ignore_min_interval. The trackers' minimum
+        # intervals take precedence over our own retry schedule.
+        h.force_reannounce()
+        self.last_refresh[k]=now
+        return True
 
     def _can_retry(self,k):
         return (not self.isolated and self.cfg.get('autoRetry',True)
@@ -289,16 +516,10 @@ class Engine:
             return
         if now<stall.next or not self._can_retry(k):
             return
-        # Tracker minimum intervals still apply. Never add trackers while
-        # waiting for metadata, and never refresh private torrents here.
-        if now-self.last_refresh.get(k,-1000)<RETRY_DELAYS[0]:
+        if not self._announce(k,h,now):
             stall.next=self.last_refresh[k]+RETRY_DELAYS[0]
             return
         stall.retry(now)
-        self.last_refresh[k]=now
-        if not (h.flags() & lt.torrent_flags.disable_dht):
-            h.force_dht_announce()
-        h.force_reannounce()
 
     def _tick(self,k,h,now):
         j=self.jobs[k]
@@ -313,8 +534,13 @@ class Engine:
                 return
             if info.priv():
                 self.private.add(k)
-            elif self.cfg['extra'] and not j['done']:
-                self._trackers(h)
+                j['publicMagnet']=False
+                helpers=set(j.pop('helpers',[]))
+                if helpers:
+                    h.replace_trackers([{'url':t['url'],'tier':t['tier']} for t in h.trackers()
+                                        if t['url'] not in helpers])
+            elif self.cfg['extra'] and not (j['done'] or j['paused']):
+                self._trackers(k,h)
             j['name']=info.name()
             if not j.get('priorities'):
                 current=h.get_file_priorities()
@@ -346,6 +572,32 @@ class Engine:
             self._request_save(k,h)
             self.last_scan[k]=now
 
+    def _network_tick(self,now):
+        if self.isolated:
+            return
+        try:
+            port=self.session.listen_port()
+            if port and port!=self.port:
+                self.port=port
+                atomic(self.state/'listen.port',str(port).encode('ascii'))
+        except (OSError,RuntimeError):
+            pass
+        self.session.post_session_stats()
+        if self.nodes and now-self.last_dht_save>=120:
+            self._save_contacts(now)
+        # Recover after waking from sleep or a network switch. Rebind only if
+        # listening actually failed, so healthy peers are left connected.
+        if not self.session.is_listening() and now-self.last_rebind>=60:
+            self.session.reopen_network_sockets(0)
+            self.last_rebind=now
+        if self.network_changed:
+            self.network_changed=False
+            self.last_rebind=now
+            for k,stall in self.stalls.items():
+                if self._can_retry(k):
+                    stall.next=min(stall.next,max(now,stall.since+RETRY_DELAYS[0],
+                                              self.last_refresh.get(k,-1000)+RETRY_DELAYS[0]))
+
     def _watch(self):
         last=0
         while not self.end.wait(.7):
@@ -355,13 +607,45 @@ class Engine:
                 self._alerts()
                 now=time.monotonic()
                 if now-last>=5 and not self.isolated:
-                    self.nodes=self.session.status().dht_nodes
+                    try:
+                        self._network_tick(now)
+                    except RuntimeError:
+                        pass
                     last=now
                 for k,h in self.handles.items():
                     try:
                         self._tick(k,h,now)
                     except Exception as exc:
                         self.errors[k]=str(exc)
+
+    def _diagnosis(self,k,s,state,stalled,total,ok,failed,web):
+        if state not in ('metadata','waiting','downloading') or not s:
+            return ''
+        if k in self.private:
+            return '私有种子仅使用原站来源，请检查站点授权。' if not s.num_peers else ''
+        if s.download_payload_rate and state=='downloading':
+            return ''
+        if state=='metadata':
+            if s.num_peers:
+                return '已连接节点，正在请求文件列表。'
+            if not self.jobs[k].get('publicMagnet') and not self.isolated:
+                return '尚未取得文件列表。公开磁链可补充公共来源，或导入同一资源的种子文件。'
+        if stalled>=20 and not s.num_peers:
+            if total and failed==total and not self.nodes:
+                return 'Tracker 暂无响应，DHT 未连通。请检查网络或尝试其他网络。'
+            if s.list_peers:
+                return '已发现节点，尚未连上。正在尝试其他连接。'
+            if web:
+                return '正在等待镜像或其他节点提供数据。'
+            if ok:
+                return 'Tracker 已响应，但尚无可用节点。可尝试其他版本或稍后重试。'
+            if not self.nodes and not self.isolated:
+                return 'DHT 尚未接入。若网络限制 UDP，可改用含 HTTPS 来源的种子。'
+        if state=='metadata':
+            return '正在查找能提供文件列表的节点。'
+        if stalled>=30 and not s.num_seeds and s.num_peers and 0<=s.distributed_copies<1:
+            return '已连接的节点可能缺少部分分片，正在等待完整来源。'
+        return ''
 
     def summary(self):
         with self.lock:
@@ -402,12 +686,18 @@ class Engine:
                     progress=min(.99999,received/max(size,1))
                 stall=self.stalls.get(k) if state in ('metadata','downloading','waiting') else None
                 now=time.monotonic()
+                stalled=max(0,int(now-stall.since)) if stall else 0
+                trackers=h.trackers() if h else ()
+                ok,failed=tracker_health(trackers)
+                web=len(h.url_seeds()) if h else 0
                 eta=None
                 if state=='downloading' and s.download_payload_rate>0:
                     eta=max(1,math.ceil((s.total_wanted-s.total_wanted_done)/s.download_payload_rate))
                 rows.append(dict(id=k,name=j['name'],state=state,error=err,meta=bool(s and s.has_metadata),
                   partial=partial,size=size,received=received,eta=eta,
-                  stalled=max(0,int(now-stall.since)) if stall else 0,
+                  stalled=stalled,trackerCount=len(trackers),trackerOK=ok,trackerFailed=failed,
+                  webSeedCount=web,publicMagnet=bool(j.get('publicMagnet')),
+                  diagnosis=self._diagnosis(k,s,state,stalled,len(trackers),ok,failed,web),
                   retries=stall.retries if stall else 0,
                   retryIn=max(0,math.ceil(stall.next-now)) if stall and self._can_retry(k) else None,
                   progress=progress,down=s.download_payload_rate if s else 0,
@@ -439,6 +729,7 @@ class Engine:
                                       media=Path(name).suffix.lower() in MEDIA))
             return dict(files=files,trackers=len(h.trackers()),webseeds=len(h.url_seeds()),
                 partial=bool(self.jobs[k].get('partial')),
+                publicMagnet=bool(self.jobs[k].get('publicMagnet')),
                 private=bool(info and info.priv()),folder=self.jobs[k]['path'],magnet=lt.make_magnet_uri(h))
 
     def act(self,k,action,link=''):
@@ -478,29 +769,37 @@ class Engine:
                 if action=='recheck':
                     self._forget_media(h)
                     h.force_recheck()
+                if self.cfg.get('extra'):
+                    self._trackers(k,h)
                 h.resume()
                 msg='已开始校验' if action=='recheck' else '已继续下载'
             elif action=='refresh':
                 info=h.torrent_file()
                 if time.monotonic()-self.last_refresh.get(k,-100)<30:
                     raise ValueError('刚刚已刷新，请稍后再试')
-                if not info or not info.priv():
-                    h.force_dht_announce()
-                    if info and self.cfg['extra']:
-                        self._trackers(h)
-                h.force_reannounce()
-                self.last_refresh[k]=time.monotonic()
-                if k in self.stalls:
-                    self.stalls[k].next=self.last_refresh[k]+RETRY_DELAYS[0]
-                msg='已请求重新发现节点，Tracker 可能限制刷新频率'
-            elif action=='public':
-                info=h.torrent_file()
+                if j['paused'] or j['done']:
+                    raise ValueError('请先继续未完成的任务')
                 if info and info.priv():
+                    h.force_reannounce()
+                    self.last_refresh[k]=time.monotonic()
+                else:
+                    if self.cfg['extra']:
+                        self._trackers(k,h)
+                    self._announce(k,h,time.monotonic())
+                if k in self.stalls:
+                    self.stalls[k].next=time.monotonic()+RETRY_DELAYS[0]
+                msg='已请求重新发现节点，Tracker 可能限制刷新频率'
+            elif action in ('boost','public'):
+                info=h.torrent_file()
+                if k in self.private or (info and info.priv()):
                     raise ValueError('不能向私有任务添加公共 Tracker')
-                self._trackers(h)
-                h.force_reannounce()
+                if not info:
+                    j['publicMagnet']=True
+                count=self._trackers(k,h)
+                if not (j['paused'] or j['done']):
+                    self._announce(k,h,time.monotonic())
                 self._request_save(k,h)
-                msg='已请求公共 Tracker 查找更多节点'
+                msg=f'已补充 {count} 个公共 Tracker' if count else '已启用公共来源'
             elif action in ('priority','select'):
                 info=h.torrent_file()
                 if not info:
@@ -708,6 +1007,7 @@ class Engine:
             if not self.session:
                 return
             self._alerts()
+            self._save_contacts(time.monotonic())
             self.session.pause()
             # A verified piece may still be queued for writing when the user
             # exits during playback. Wait for disk completion before asking for
