@@ -1,0 +1,1 @@
+Android 15 UI tests use JUnit 4.13.2, Robolectric 4.14.1 and SDK 35. Compile with generated R.java from AAPT2. Run Smoke and RenderAndroid in a test working directory. The latter renders four PNG screenshots and uses a local service binder. Neither test installs an APK on hardware.

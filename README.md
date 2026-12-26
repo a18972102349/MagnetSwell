@@ -1,19 +1,37 @@
 # 磁涌 MagnetSwell
 
-Windows 上的磁力搜索、下载和播放客户端。在一个窗口里查找资源、比较来源、选择要下载的文件，视频缓冲后就能播放。
+在 Android 手机上或 Windows 电脑上搜索磁链、比较来源、选择文件并边下边播。两个客户端均可独立运行，任务保存在各自设备上。
 
-**[下载 Windows x64 版](https://github.com/a18972102349/MagnetSwell/releases/download/v2.0.0/MagnetSwell-2.0-Windows-x64.exe)** · [观看宣传片](https://github.com/a18972102349/MagnetSwell/releases/download/v2.0.0/MagnetSwell-2.0.mp4) · [使用说明](使用说明.txt) · [构建与测试](BUILD.md)
+| 平台 | 安装包 | 说明与源码 |
+| --- | --- | --- |
+| Android 9 及以上 | **[下载安卓 APK](https://github.com/a18972102349/MagnetSwell/releases/download/android-v2.0.0/MagnetSwell-2.0.0-Android.apk)** | [手机使用说明与源码](android/) · [发行记录与校验值](https://github.com/a18972102349/MagnetSwell/releases/tag/android-v2.0.0) |
+| Windows 10 / 11 x64 | **[下载 Windows EXE](https://github.com/a18972102349/MagnetSwell/releases/download/v2.0.0/MagnetSwell-2.0-Windows-x64.exe)** | [使用说明](使用说明.txt) · [构建与测试](BUILD.md) · [观看宣传片](https://github.com/a18972102349/MagnetSwell/releases/download/v2.0.0/MagnetSwell-2.0.mp4) |
+
+## Android 手机版
+
+<p>
+  <img src="docs/android-home.png" alt="安卓首页与搜索" width="23%">
+  <img src="docs/android-sites.png" alt="站点选择与雨花阁入口" width="23%">
+  <img src="docs/android-downloads.png" alt="下载任务管理" width="23%">
+  <img src="docs/android-player.png" alt="直链与本地视频播放" width="23%">
+</p>
+
+以上为 Android 15 框架测试环境渲染的界面。手机端支持 44 个聚合来源，默认启用 15 个。雨花阁通过系统浏览器打开，遇到站内验证可在浏览器中完成。
+
+下载 APK 后在手机文件管理器中打开。可以先搜索 `Ubuntu`，或点首页开放短片的播放图标试播。下载完成后，在「查看 / 导出文件」中选择「另存到手机」。卸载应用前请先导出需要保留的文件。
+
+## Windows 桌面版
 
 ![磁涌 2.0 Windows 客户端](docs/cover.png)
 
-## 快速开始
+### 快速开始
 
 1. 使用 Windows 10 或 11 x64，需有 .NET Framework 4.8 和 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)。若旧版仍在运行，先在旧版中点「退出程序 → 保存并退出」。
 2. 从 [v2.0.0 发行页](https://github.com/a18972102349/MagnetSwell/releases/tag/v2.0.0) 下载并打开 `MagnetSwell-2.0-Windows-x64.exe`。客户端未做数字签名，无需安装 Python。
 3. 按 **Ctrl + K** 搜索 `Ubuntu`，或点「新建任务」粘贴磁力链接、BT 哈希或种子网址。也可直接拖入 `.torrent` 文件。
 4. 点「下载」并确认任务。获取种子信息后，可在「下载管理 → 详情」中选择文件。最小化可继续下载，关闭窗口会保存进度并退出。
 
-## 搜索哪些站点
+### 搜索哪些站点
 
 打开左侧「磁力网站」可以查看 **45 个入口**。其中 **44 个网站和目录**支持聚合检索，全新配置默认开启 **16 个**。首页的站名可直接切换到单站搜索。相同磁链哈希或相同地址会合并显示，点「查看明细」可检查或重试各站请求。
 
@@ -21,7 +39,7 @@ Windows 上的磁力搜索、下载和播放客户端。在一个窗口里查找
 
 可在「管理来源」添加 Torznab、RSS、Atom 或 JSON 接口。完整站点清单、示例关键词及自定义接口格式见[使用说明](使用说明.txt)。
 
-## 下载与播放
+### 下载与播放
 
 - **冷门资源**可按做种人数排序，并在下载停滞时重新查找节点。公开任务可补充 Tracker 或指向相同文件的 Web Seed。若所有可用来源都缺少同一分片，下载仍需等待完整来源上线。
 - **边下边播**会优先下载播放位置附近的分片。支持续播、倍速和本地 SRT、WebVTT 字幕。播放效果取决于可用分片、网络和解码支持。
@@ -29,6 +47,6 @@ Windows 上的磁力搜索、下载和播放客户端。在一个窗口里查找
 
 ## 隐私与许可
 
-联网检索会把关键词发给选中的搜索接口。BT 节点和 Tracker 可见连接地址，下载时可能向其他节点分享已取得的分片。程序数据保存在 `%LOCALAPPDATA%\MagnetSwell`。提交问题时请勿附上数据目录、密钥或带私人凭据的链接。
+联网检索会把关键词发给选中的搜索接口。BT 节点和 Tracker 可见连接地址，下载时可能向其他节点分享已取得的分片。Windows 版将数据保存在 `%LOCALAPPDATA%\MagnetSwell`，Android 版使用应用专属目录。提交问题时请勿附上数据目录、密钥或带私人凭据的链接。
 
-磁涌不托管搜索结果。请只下载、播放和分享有权使用的内容。第三方站点的可用性由各站维护。依赖组件的许可见[第三方许可](第三方许可.txt)，仅适用于相应组件。项目自身尚未指定开源许可证。
+磁涌不托管搜索结果。请只下载、播放和分享有权使用的内容。第三方站点的可用性由各站维护。依赖组件的许可见 [Windows 第三方许可](第三方许可.txt) 和 [Android 第三方许可](android/assets/NOTICE.txt)，仅适用于相应组件。项目自身尚未指定开源许可证。

@@ -1,0 +1,13 @@
+private/
+build/
+/lib/
+*.p12
+*.jks
+*.keystore
+*.apk
+*.idsig
+*.class
+__pycache__/
+local.properties
+.idea/
+.gradle/
